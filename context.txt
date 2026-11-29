@@ -20,13 +20,13 @@ requested refinements:
   endpoint.
 - A protected profile lookup returning the student's names, email, and profile
   picture URL.
-- Instructor account, detail, professional-info, education, and
-  payment-information SQLModels with email verification, optional 2FA,
-  email/Google auth, verification/degree/gender enums, and JSON expertise/social
-  links, plus public email/password registration and login routes with optional
-  email OTP two-factor authentication.
+- Instructor account, info, professional-info, and payment-information
+  SQLModels with email verification, optional 2FA, email auth,
+  verification/gender enums, JSON expertise/social links, and education
+  snapshots, plus public email/password registration and login routes with
+  optional email OTP two-factor authentication.
 - A complete instructor authentication suite: OTP verification and resend,
-  Google login, email verification, password-reset email/reset, current session,
+  email verification, password-reset email/reset, current session,
   and logout.
 - Non-null Student.role="student" and Instructor.role="instructor" fields.
 - A shared Redis session contract of exactly {"id", "email", "role"} for both
@@ -335,59 +335,22 @@ Instructor Models
     profile_pic_url: nullable str, default null, max 2048 characters
     cover_image_url: nullable str, default null, max 2048 characters
     auth_method: AuthMethod EMAIL = "email", GOOGLE = "google"; defaults to
-                 EMAIL and is non-null
+                 EMAIL and is non-null. GOOGLE remains for legacy rows; no
+                 Google auth route creates it.
     created_at / updated_at: timezone-aware datetimes
-- InstructorDetail (table "instructor_detail") fields:
+- InstructorInfo (table "instructor_info") fields:
     id: UUID primary key (uuid4)
     instructor_id: UUID, required, indexed, FK to instructor.instructor_id
-                   (not unique, so an instructor can have multiple details)
+                   (not unique, so an instructor can have multiple info records)
     verification_status: InstructorVerificationStatus PENDING_REVIEW =
                          "pending_review", UNDER_REVIEW = "under_review",
                          REJECTED = "rejected", VERIFIED = "verified";
                          defaults to PENDING_REVIEW
     version: integer, default 1
-    created_at / updated_at: timezone-aware datetimes
-- ProfessionalInfo (table "professional_info") fields:
-    id: UUID primary key (uuid4)
-    instructor_id: UUID, required, indexed, FK to instructor.instructor_id
-    instructor_detail_id: UUID, required, unique, indexed, FK to
-                          instructor_detail.id (one-to-one)
-    first_name: required, max 100 characters
-    middle_name: nullable, default null, max 100 characters
-    last_name: required, max 100 characters
-    gender: Gender MALE = "male", FEMALE = "female"; required
-    country_of_residence: required, max 100 characters
-    state: required, max 100 characters
-    city: required, max 100 characters
-    bio: required, max 1000 characters
-    headline: required, max 255 characters
-    expertise: required JSON list[str]
-    years_of_exp: required int
-    current_occupation: required, max 255 characters
-    company: nullable, default null, max 255 characters
-    social_links: required JSON list[dict[str, str]]
-    created_at / updated_at: timezone-aware datetimes
-- Education (table "education") fields:
-    id: UUID primary key (uuid4)
-    instructor_id: UUID, required, indexed, FK to instructor.instructor_id
-    instructor_detail_id: UUID, required, unique, indexed, FK to
-                          instructor_detail.id (one-to-one)
-    institution_name: required, max 255 characters
-    degree_type: DegreeType HIGH_SCHOOL = "high_school",
-                 DIPLOMA = "diploma", ASSOCIATE = "associate",
-                 BACHELORS = "bachelors",
-                 POSTGRADUATE_DIPLOMA = "postgraduate_diploma",
-                 MASTERS = "masters", DOCTORATE = "doctorate",
-                 PROFESSIONAL_CERTIFICATION = "professional_certification",
-                 OTHER = "other"; required
-    field_of_study: required, max 255 characters
-    major: nullable, default null, max 255 characters
-    minor: nullable, default null, max 255 characters
-    start_date: nullable SQL Date, default null
-    end_date: nullable SQL Date, default null
-    is_currently_studying: bool, default false
-    grade: nullable, default null, max 100 characters
-    description: nullable SQL Text, default null
+    professional_info: nullable JSON object, default null
+    education: nullable JSON object, default null
+    payment_info: nullable JSON object, default null
+    identification: nullable JSON object, default null
     created_at / updated_at: timezone-aware datetimes
 - Onboard (table "onboard") fields:
     id: UUID primary key (uuid4)
@@ -410,11 +373,11 @@ Instructor Models
     version_num: integer, default 1
     created_at / updated_at: timezone-aware datetimes
 - Database enum names are instructor_auth_method,
-  instructor_detail_verification_status, professional_info_gender,
-  education_degree_type, and onboarding_status; all store lowercase values.
-- Education dates use SQL Date. The models intentionally contain no custom
-  validation; callers are expected to validate input separately.
-- All six instructor models are imported in app/main.py so
+  instructor_info_verification_status, and onboarding_status; all store
+  lowercase values.
+- The models intentionally contain no custom validation; callers are expected
+  to validate input separately.
+- All four instructor models are imported in app/main.py so
   SQLModel.metadata.create_all creates their tables on a fresh database.
 
 Instructor Registration
@@ -428,7 +391,7 @@ Instructor Registration
   is_email_verified=False, and an Argon2 password hash.
 - Immediately after the instructor flush, it creates an Onboard row with the
   default not_started status, step 0, and null start/completion timestamps.
-- It also creates an InstructorDetail row with verification_status=pending_review
+- It also creates an InstructorInfo row with verification_status=pending_review
   and version=1.
 - It stores token -> instructor UUID in Redis with a 120-second TTL and builds
   {APP_HOST}/email-verification?token={token}, using the same frontend path as
@@ -437,7 +400,7 @@ Instructor Registration
   template_type=email_verification, content={"link": ...}, and to_email.
 - It creates an Outbox row with table="notification", ref_id=<notification UUID>,
   and the standard process_notification payload.
-- The Instructor, Onboard, InstructorDetail, Notification, and Outbox rows commit
+- The Instructor, Onboard, InstructorInfo, Notification, and Outbox rows commit
   in one transaction.
 - Success is 201 with instructor_id and "Registration successful. Please verify
   your email." Duplicate email is 409, Redis failure is 503, and validation
@@ -506,9 +469,9 @@ Instructor Overview and 2FA
 - GET /instructor/api/v1/ is protected and returns instructor_id, email,
   is_2fa_enabled, profile_pic_url, cover_image_url, and the selected
   verification_status.
-- InstructorDetail rows are ordered by version descending. The selected status
+- InstructorInfo rows are ordered by version descending. The selected status
   priority is under_review, pending_review, verified, then rejected (the
-  requested failed fallback). No details returns 404 "Instructor detail not
+  requested failed fallback). No info records returns 404 "Instructor info not
   found".
 - PATCH /instructor/api/v1/2fa accepts exactly {"status": <bool>} with Pydantic
   strict boolean validation. Matching status returns "2FA already enabled" or
@@ -518,27 +481,32 @@ Instructor Overview and 2FA
 
 Instructor Professional Info
 - POST /instructor/api/v1/professional_info is protected and accepts the
-  Pydantic profile payload.
-- The endpoint resolves the instructor's latest InstructorDetail by version
-  descending, with created_at descending as the tie-breaker.
-  Missing instructors return 404 "Instructor not found"; missing detail records
-  return 404 "Instructor detail not found".
-- It creates a ProfessionalInfo row with the payload columns, Gender enum,
-  JSON expertise/social_links, instructor_id, and instructor_detail_id. If
-  professional info already exists for that detail, it returns 403 "Professional
-  info already exists".
-- Creation locks the instructor's Onboard row with SELECT FOR UPDATE, increments
-  onboarding_step, and sets status to completed + is_onboarded=true at step 6,
-  otherwise not_started becomes in_progress. The onboard update and
-  professional-info insert commit atomically. Missing onboard returns 404
+  Pydantic profile JSON payload.
+- It resolves the latest InstructorInfo by version descending (created_at
+  descending tie-breaker). Missing instructors return 404 "Instructor not
+  found"; missing info records return 404 "Instructor info not found".
+- If InstructorInfo.professional_info is already set, it returns 403
+  "Professional info already exists".
+- Creation locks Onboard with SELECT FOR UPDATE, increments onboarding_step,
+  and sets completed + is_onboarded=true when the new step reaches
+  onboarding_max_steps (default 4), otherwise not_started becomes in_progress.
+  Missing onboard returns 404
   "Onboard record not found".
-- PATCH /instructor/api/v1/professional_info accepts the same all-optional
-  payload, ignores omitted/null values, updates supplied non-null columns, and
-  returns the full updated record. Missing info returns 404 "Professional info
-  not found".
-- GET /instructor/api/v1/professional_info returns the latest detail's
-  professional info, or 404 when the detail/info is missing. Responses use
-  InstructorProfileCreateRequest and exclude None values.
+- The validated payload is stored as JSON in InstructorInfo.professional_info;
+  no separate table row is created. Success is 201 with the full
+  InstructorInfo.
+- GET selects only InstructorInfo rows with professional_info set, in
+  under_review -> pending_review -> verified -> rejected order, using version
+  desc within each status, and returns the full InstructorInfo. No matching row
+  returns 404 "Professional info not found".
+- PATCH accepts the JSON payload with every field optional; an empty payload
+  returns 422. under_review returns 403 "Professional info cannot be updated
+  while verification is under review". pending_review merges non-null fields
+  into its JSON (404 if professional_info is null). verified/rejected creates a
+  new pending_review InstructorInfo with version + 1 and deep-copies
+  professional_info, education, payment_info, and identification from the
+  latest verified (fallback rejected) info before applying updates. It returns
+  the full InstructorInfo; onboarding is untouched.
 
 Instructor Profile Picture
 - POST /instructor/api/v1/profile-pic is protected and multipart. It accepts
@@ -568,22 +536,6 @@ Instructor Cover Image
   cover_image_url, and commits. Missing images are idempotent with message
   "Cover image is not set"; MinIO failures return 503 without clearing the URL.
 - Missing instructors return 404; invalid sessions return 401.
-
-Instructor Google Authentication
-- GET /instructor/api/v1/google?code=...&state=... is public. Google token
-  exchange and userinfo helpers live in
-  backend/app/services/instructor/google.py.
-- Existing matching instructors are marked verified when necessary without
-  changing auth_method. New instructors are created with
-  is_email_verified=true, auth_method=google, role="instructor" (the model
-  default), and password_hash=None.
-- With 2FA enabled, Google login creates the same hashed OTP challenge and
-  redirects to {app_host}/otp-verification?token=...; no session or refresh
-  cookie is created.
-- Without 2FA, it creates the instructor session, sets the signed refresh
-  cookie, and redirects to {app_host}/dashboard.
-- Missing code and any exception redirect 302 to
-  {app_host}/{state}?msg=google_authentication_failed; missing state returns 422.
 
 Instructor Current Session
 - GET /instructor/api/v1/me is protected and returns {id, email} from
@@ -645,15 +597,17 @@ Verification Model
 
 Profile Pictures and MinIO
 - docker-compose.yml adds minio (API 9000, console 9001) and a one-shot
-  minio-init service. minio-init waits for the server, creates the profilepics
-  and coverimages buckets with --ignore-existing, sets anonymous download access
-  on both, and exits.
+  minio-init service. minio-init waits for the server, creates the profilepics,
+  coverimages, certificate, and identification buckets with --ignore-existing,
+  sets anonymous download access on all four, and exits.
 - The backend depends on minio-init with service_completed_successfully. MinIO
   root credentials come from MINIO_ROOT_USER and MINIO_ROOT_PASSWORD, defaulting
   to coursewave and coursewave-secret.
 - Settings: minio_endpoint (minio:9000 in Compose, localhost:9000 by default),
   minio_public_url, minio_access_key, minio_secret_key, minio_bucket
-  (profilepics), minio_cover_bucket (coverimages), and minio_secure (false).
+  (profilepics), minio_cover_bucket (coverimages), minio_certificate_bucket
+  (certificate), minio_identification_bucket (identification), and
+  minio_secure (false).
 - Profile update route: PATCH /student/api/v1/profile, protected automatically
   by AuthMiddleware, multipart/form-data fields first_name, middlename, and
   profile_pic.
@@ -825,15 +779,13 @@ Completed
   Invalid session IDs return 401 and a missing student returns 404.
 - Added instructor SQLModels: Instructor (unique required email,
   verification/2FA defaults, nullable password_hash, AuthMethod),
-  InstructorDetail (non-unique instructor_id FK, verification status, version),
-  ProfessionalInfo (one-to-one instructor_detail_id FK with the JSON profile
-  columns), Education (unique instructor_detail_id FK, institution_name,
-  DegreeType, field_of_study, optional major/minor/date/grade/description,
-  is_currently_studying), PaymentInfo (unique instructor_id FK, version_num),
-  and Onboard (unique instructor_id FK, onboarding status/step/timestamps), and
-  registered all six for table creation. The separate InstructorProfile and
-  Experience models were removed; professional profile data is stored in
-  ProfessionalInfo columns.
+  InstructorInfo (non-unique instructor_id FK, verification status, version,
+  JSON professional/education/payment/identification snapshots), PaymentInfo
+  (unique instructor_id FK, version_num), and Onboard (unique instructor_id FK,
+  onboarding status/step/timestamps), and registered all four for table
+  creation. The separate InstructorProfile, Experience, Education, and
+  ProfessionalInfo models were removed; professional and education data are
+  stored in InstructorInfo JSON fields.
 - Added Student.is_suspended and Student.is_verified, both defaulting to false.
 - Added the Verification SQLModel with a UUID id, indexed instructor_id FK, JSON
   id_verification/academic_verification, VerificationStatus defaulting to
@@ -841,7 +793,7 @@ Completed
   registered it for table creation.
 - Added public POST /instructor/api/v1/register with instructor-local schema
   validation, a 120-second Redis verification token, the shared
-  /email-verification link path, and Instructor + Onboard + InstructorDetail +
+  /email-verification link path, and Instructor + Onboard + InstructorInfo +
   email Notification + Outbox insertion in one transaction. Added the route to
   the default auth exclude paths, .env.example, and docker-compose.yml, and
   included the instructor router in app/main.py.
@@ -877,9 +829,7 @@ Completed
   email, password reset, message responses, and /me.
 - Added instructor utilities for password-reset links, action-token lookup,
   hashed OTP challenge parsing/storage, expiry checks, password-reset
-  notifications, Google failure redirects, and the new error/message constants.
-- Added backend/app/services/instructor/google.py with service-local Google token
-  exchange, userinfo retrieval, and error handling.
+  notifications, and the new error/message constants.
 - Added POST /instructor/api/v1/verify-otp with six-digit code validation,
   Argon2 code-hash verification, 2-minute expiry enforcement, replay-safe
   challenge deletion, login-token creation, refresh-cookie setting, and the
@@ -887,9 +837,6 @@ Completed
 - Added POST /instructor/api/v1/resend-otp with expired-only replacement,
   same-token hashed challenges, 24-hour TTL, OTP notification/outbox creation,
   and the "OTP resent successfully" response.
-- Added GET /instructor/api/v1/google with account creation/verification,
-  instructor-local Google helpers, 2FA-aware OTP redirects, dashboard redirects,
-  and failure redirects.
 - Added GET /instructor/api/v1/me and POST /instructor/api/v1/logout with the same
   identity and cookie-clearing behavior as the student endpoints.
 - Added PATCH /instructor/api/v1/verify-email, POST /instructor/api/v1/email, and
@@ -901,42 +848,73 @@ Completed
   idempotent empty-state handling, and MinIO failure handling.
 - Added POST/DELETE /instructor/api/v1/cover-image with the same validation and
   lifecycle as profile-pic, using the coverimages bucket and cover_image_url.
+- Added Education.certificate_url and POST /instructor/api/v1/education with a
+  strict multipart form, a single UploadFile certificate_image validated
+  entirely in InstructorEducationForm (jpg/jpeg/png, non-empty, under 5 MB),
+  latest-InstructorInfo conflict handling, certificate upload to the
+  certificate bucket, UUID object keys, and a JSON payload stored in
+  InstructorInfo.education. It locks the Onboard row with SELECT FOR UPDATE,
+  increments onboarding_step, completes at onboarding_max_steps (default 4),
+  and returns the full InstructorInfo. Commit failures delete the new object.
+- Added GET and PATCH /instructor/api/v1/education. GET returns the
+  highest-priority InstructorInfo with education set, using under_review ->
+  pending_review -> verified -> rejected and version-desc ordering per status.
+  PATCH updates pending_review education in place, or creates a new
+  pending_review info (version+1) deep-copied from the latest verified (fallback
+  rejected) info, applies optional form fields, and replaces certificates with a
+  new UUID key/URL while keeping the old object.
+- Added POST/GET/PATCH /instructor/api/v1/identification. POST validates
+  identification_type (NATIONAL_ID, DRIVERS_LICENCE,
+  INTERNATIONAL_PASSPORT) plus a single jpg/jpeg/png id_image up to 5 MB,
+  stores {identification_type, id_image_url} in InstructorInfo.identification,
+  updates onboarding (completed at onboarding_max_steps (default 4)), and returns the full info. GET
+  selects only rows with identification set using the standard status priority
+  and version ordering. PATCH requires both fields, rejects under_review with
+  403, updates/creates pending_review identification, and versions
+  verified/rejected info with deep-copied JSON while keeping old images.
+- Added POST/GET/PATCH /instructor/api/v1/payment_info. POST validates
+  full_name, 10-digit account_number, and a case-insensitive NIG_BANKS bank
+  (canonicalized), stores {full_name, account_number, bank} in
+  InstructorInfo.payment_info, updates onboarding to completed at onboarding_max_steps (default 4),
+  and returns the full info. GET uses the standard status priority and only
+  rows with payment_info set. PATCH merges optional fields, rejects empty
+  payloads with 422, returns 403 for under_review, updates pending_review in
+  place, and versions verified/rejected info with deep-copied JSON.
+- Gave the education and professional_info routers their own
+  /instructor/api/v1 prefixes and registered both directly in app/main.py.
 - Added GET /instructor/api/v1/ with latest-version detail ordering and
   under_review/pending_review/verified/rejected status priority.
 - Added PATCH /instructor/api/v1/2fa with strict boolean validation, idempotent
   already-enabled/disabled responses, update commits, and rollback.
-- Added POST /instructor/api/v1/professional_info with Pydantic validation,
-  latest-InstructorDetail resolution, ProfessionalInfo column storage, Gender
-  enum conversion, JSON expertise/social_links, and 403 handling for existing
-  records.
-- Added PATCH /instructor/api/v1/professional_info with all-optional Pydantic
-  fields, non-null-only column updates, 404 handling, and commit rollback.
-- Added GET /instructor/api/v1/professional_info with ProfessionalInfo lookup,
-  404 handling for missing details/records, and validated responses.
-- Added instructor_id FKs to ProfessionalInfo and Education alongside their
-  unique instructor_detail_id relationships.
-- Professional-info POST now locks the instructor's Onboard row with
-  SELECT FOR UPDATE, increments onboarding_step, moves not_started to
-  in_progress, and marks completed/is_onboarded=true when the step reaches 6.
-- Professional-info endpoints now resolve the latest InstructorDetail by version
-  descending, using created_at descending only as a tie-breaker.
+- Rewrote the professional-info POST/GET/PATCH routes to store
+  InstructorInfo.professional_info JSON. POST validates the JSON payload,
+  returns 403 when the field is already set, updates onboarding (completed at
+  onboarding_max_steps (default 4), otherwise not_started -> in_progress), and
+  returns the full
+  InstructorInfo. GET selects only rows with professional_info set using
+  under_review -> pending_review -> verified -> rejected and version-desc
+  ordering. PATCH merges non-null fields, rejects empty payloads with 422,
+  returns 403 for under_review, updates pending_review in place, and creates a
+  new pending_review info (version + 1) with deep-copied JSON for
+  verified/rejected.
+- Removed the ProfessionalInfo SQLModel/table and professional_info_gender
+  enum.
 - Added minio_cover_bucket (coverimages), MINIO_COVER_BUCKET environment
   examples, Compose environment, and coverimages bucket creation in minio-init.
 - Removed the separate InstructorProfile model/table.
-- Replaced Education with the new institution/degree/field-of-study schema,
-  DegreeType enum, SQL Date fields, Text description, instructor_id FK, and
-  one-to-one instructor_detail_id FK.
+- Removed the Education SQLModel/table; education is now stored in the
+  InstructorInfo.education JSON field.
 - Replaced Kafka/WebSocket notification delivery with Redis pub/sub publishing
   and the authenticated /notification/push SSE stream.
 - Added the new public instructor paths to base_config.py, backend/.env.example,
   and docker-compose.yml; /me and /logout remain protected.
 - Added tests/instructor_fakes.py and test_instructor_verify_otp.py,
-  test_instructor_resend_otp.py, test_instructor_google.py,
+  test_instructor_resend_otp.py,
   test_instructor_verify_email.py, test_instructor_password_reset.py,
   test_instructor_me.py, test_instructor_logout.py,
   test_instructor_professional_info.py, test_instructor_profile_pic.py,
   test_instructor_cover_image.py, and test_instructor_overview.py.
-- Updated instructor login/Google/OTP tests for Argon2 code hashes, exp values,
+- Updated instructor login/OTP tests for Argon2 code hashes, exp values,
   24-hour TTLs, POST verification, expired-token handling, and resend behavior.
 - Updated existing tests for role defaults and the exact {id, email, role}
   session contract.
@@ -955,11 +933,14 @@ Blocked
 
 Next Move
 - None. The outbox, student authentication/recovery, instructor authentication
-  and recovery, Google OAuth with required state, OTP verification and resend,
+  and recovery, student Google OAuth with required state, OTP verification and
+  resend,
   current session, logout, roles and the shared session contract, MinIO
   profile-picture,
-  profile lookup, instructor account/detail/professional-info/education/onboard/
-  payment models, instructor registration and login with optional 2FA,
+  profile lookup, instructor account/info/professional-info/onboard/payment
+  models, instructor education/certificate, identification, and payment-info
+  creation, JSON storage, lookup, and versioned updates, instructor registration
+  and login with optional 2FA,
   onboarding step/status transitions, Redis pub/sub push plus SSE streaming,
   verification model, student suspension/verification flags, profile-picture
   overwrite, and student utility extraction flows are complete and validated
@@ -971,31 +952,34 @@ Known Gaps
   should insert an Outbox row in the same transaction as their business write.
 - SendGrid, Termii, and Google OAuth defaults are placeholders that must be
   replaced.
+- Existing MinIO deployments need the identification bucket created and made
+  publicly readable; Compose minio-init handles this automatically.
 - Password reset does not invalidate existing access or refresh sessions.
 - OTP challenges created before the hashed-challenge change use the old plaintext
   otp_code payload and are rejected; affected instructors must log in again.
 - No migration framework exists. Existing databases need the notification,
-  outbox, instructor, instructor_detail, professional_info, education, onboard,
-  payment_info, and verification tables created manually because create_all only
-  creates missing tables on a fresh database. Existing student tables also need
-  is_suspended and is_verified boolean columns added with NOT NULL DEFAULT false,
-  plus role VARCHAR(20) NOT NULL DEFAULT 'student'. Existing instructor tables
-  need role VARCHAR(20) NOT NULL DEFAULT 'instructor', nullable
+  outbox, instructor, instructor_info, onboard, payment_info, and verification
+  tables created manually because create_all only creates missing tables on a
+  fresh database. Existing instructor_detail tables should be renamed to
+  instructor_info, the enum renamed to instructor_info_verification_status, and
+  nullable JSON columns professional_info, education, payment_info, and
+  identification added. Existing education and professional_info rows must be
+  migrated into InstructorInfo.education and InstructorInfo.professional_info,
+  respectively, and both legacy tables dropped. Existing student tables also
+  need is_suspended and is_verified boolean columns added with NOT NULL DEFAULT
+  false, plus role VARCHAR(20) NOT NULL DEFAULT 'student'. Existing instructor
+  tables need role VARCHAR(20) NOT NULL DEFAULT 'instructor', nullable
   profile_pic_url VARCHAR(2048), and cover_image_url VARCHAR(2048) columns. The
   old instructor profile JSON column should be dropped after migrating data into
-  professional_info. The old instructor_profile and experience tables should be
-  dropped. The professional_info and education tables also need instructor_id
-  UUID NOT NULL columns backfilled from instructor_detail. The education table
-  should be dropped/recreated with instructor_detail_id and the
-  education_degree_type enum. Existing education data requires a manual backfill
-  through instructor_detail. If the earlier schema exists, drop the
-  unused release_after column manually.
+  InstructorInfo.professional_info. The old instructor_profile and experience
+  tables should be dropped. If the earlier schema exists, drop the unused
+  release_after column manually.
 
 
 Validation Results
 ------------------
-- pytest -q: 575 passed, no warnings.
-- Instructor-focused suite (pytest -k instructor): 227 passed.
+- pytest -q: 659 passed, no warnings.
+- Instructor-focused suite (pytest -k instructor): 311 passed.
 - compileall: passed.
 - pip check: no broken requirements.
 - git diff --check: passed; Git reported only LF-to-CRLF checkout warnings.
@@ -1024,9 +1008,9 @@ Validation Results
 - Instructor auth tests cover Argon2 OTP hashes, 2-minute exp, 24-hour TTL,
   POST verification, expired 403 behavior, expired-only resend, new
   notification/outbox rows, legacy plaintext challenge rejection, wrong/
-  missing/malformed/replay behavior, Google login/creation/2FA/failure
-  redirects, email verification, password-reset email/reset, /me and logout,
-  Redis/commit failures, and the exact {id, email, role} session shape.
+  missing/malformed/replay behavior, email verification, password-reset
+  email/reset, /me and logout, Redis/commit failures, and the exact
+  {id, email, role} session shape.
 - Instructor profile-picture tests cover first upload, existing-key overwrite,
   unparseable URL replacement, strict multipart validation, extension/size
   rejection, auth/instructor errors, MinIO and commit failures, delete and
@@ -1035,10 +1019,34 @@ Validation Results
   against the coverimages bucket, strict multipart validation, auth and
   instructor errors, MinIO/commit failures, delete/idempotent behavior, and
   cleanup.
+- Instructor education tests cover jpg/png uploads, the certificate bucket,
+  UUID object keys, JSON storage in InstructorInfo.education, full-info
+  responses, GET status priority/version ordering and null-education skipping,
+  PATCH under_review 403, pending updates, verified/rejected info versioning
+  with deep-copied JSON, fallback source selection, 403 conflicts, missing
+  instructor/info/onboard records, form/certificate validation, MinIO/commit
+  failures and cleanup, auth errors, latest-info selection, max-step onboarding
+  completion, and NOT_STARTED to IN_PROGRESS transitions.
+- Instructor identification tests cover jpg/png uploads, the identification
+  bucket and UUID object keys, JSON storage in InstructorInfo.identification,
+  GET status priority/version selection and null-identification skipping,
+  PATCH under_review 403, pending replacement/creation, verified/rejected info
+  versioning with deep-copied JSON, 403 conflicts, missing instructor/info/
+  onboard records, form/type/extension/size validation (including exactly 5 MB),
+  MinIO/commit failure cleanup, auth errors, onboarding transitions, and full
+  info responses.
+- Instructor payment-info tests cover NIG_BANKS membership, JSON storage in
+  InstructorInfo.payment_info, full-info responses, case-insensitive bank
+  canonicalization, mobile banks, GET status priority/version selection and
+  null-payment skipping, POST conflicts, PATCH under_review 403, pending
+  updates, verified/rejected versioning with deep-copied JSON, 10-digit account
+  validation, empty/invalid payloads, onboarding max-step transitions, auth
+  errors, and commit rollback.
 - Instructor professional-info tests cover POST model creation on the latest
-  detail, GET lookup, PATCH column updates, missing-detail/info 404s, optional
-  fields, social-link rules, gender/expertise/year validation, auth/instructor
-  errors, and rollback.
+  detail, GET lookup, PATCH column updates, the under_review 403, pending-detail
+  backfill from an earlier version, verified/rejected version creation,
+  missing-detail/info 404s, optional fields, social-link rules,
+  gender/expertise/year validation, auth/instructor errors, and rollback.
 - Instructor overview/2FA tests cover status priority, version ordering, no-detail
   handling, payload shape, idempotent 2FA messages, strict boolean validation,
   updates, and rollback.
@@ -1056,17 +1064,18 @@ Validation Results
 Relevant Files
 --------------
 - backend/app/base_config.py
-  Settings, DEFAULT_AUTH_EXCLUDE_PATHS (including the public instructor auth
-  paths), DEFAULT_RATELIMIT_ROUTES, ratelimit_routes native list, rabbitmq_url,
-  SendGrid, PostgreSQL, Redis pub/sub channel, Termii, and Redis settings plus
-  split_csv helper.
+  Settings (including onboarding_max_steps, default 4), DEFAULT_AUTH_EXCLUDE_PATHS
+  (including the public instructor auth paths), DEFAULT_RATELIMIT_ROUTES,
+  ratelimit_routes native list, rabbitmq_url, SendGrid, PostgreSQL, Redis
+  pub/sub channel, Termii, and Redis settings plus split_csv helper.
 - backend/app/base_utils/__init__.py
   Shared utc_now helper used by the student and notification models.
 - backend/app/redis_config/__init__.py
   Async and synchronous Redis client factories built from Settings.
 - backend/app/main.py
-  create_app, lifespan, Redis provider, student/instructor/notification route
-  registration, middleware order, and Notification import for table creation.
+  create_app, lifespan, Redis provider, student/instructor/education/
+  professional-info/notification route registration, middleware order, and
+  Notification import for table creation.
 - backend/app/security.py
   Argon2, JWT creation/verification, duration parsing, Express-compatible
   signed-cookie helpers.
@@ -1081,18 +1090,11 @@ Relevant Files
   fixed-window and token-bucket handlers, headers, and 429 responses.
 - backend/app/middleware/request_logger.py
   BaseHTTPMiddleware request logging.
-- backend/app/services/instructor/model/education.py
-  Education SQLModel with UUID id, instructor_id FK, unique
-  instructor_detail_id FK, institution_name, DegreeType enum, field_of_study,
-  optional major/minor/date/grade/description fields, is_currently_studying, and
-  timestamps.
-- backend/app/services/instructor/model/instructor_detail.py
-  InstructorDetail SQLModel with UUID id, indexed non-unique instructor_id FK,
-  InstructorVerificationStatus, version, and timestamps.
-- backend/app/services/instructor/model/professional_info.py
-  ProfessionalInfo SQLModel with UUID id, instructor_id FK, unique
-  instructor_detail_id FK, all JSON profile columns, Gender enum, JSON
-  expertise/social_links, and timestamps.
+- backend/app/services/instructor/model/instructor_info.py
+  InstructorInfo SQLModel with UUID id, indexed non-unique instructor_id FK,
+  InstructorVerificationStatus, DegreeType, version, nullable JSON
+  professional_info/education/payment_info/identification snapshots, and
+  timestamps. The DB enum is instructor_info_verification_status.
 - backend/app/services/instructor/model/onboard.py
   Onboard SQLModel with UUID id, unique indexed instructor_id FK, onboarding
   status/step, and optional started/completed timestamps.
@@ -1104,25 +1106,44 @@ Relevant Files
   PaymentInfo SQLModel with unique instructor_id FK, full_name, account_number,
   bank, and version_num.
 - backend/app/services/instructor/router/instructor.py
-  Instructor registration, login, OTP verification/resend, Google auth, current
-  session, logout, profile-picture upload/delete, email verification,
+  Instructor registration, login, OTP verification/resend, current session,
+  logout, profile-picture upload/delete, email verification,
   password-reset email/reset, hashed 2FA challenges, Redis sessions, refresh
   cookies, and failure cleanup.
+- backend/app/services/instructor/router/education.py
+  Education POST/GET/PATCH with JSON storage in InstructorInfo.education,
+  status-priority GET selection, pending updates, verified/rejected info
+  versioning with deep-copied JSON, certificate upload/replacement, UUID object
+  keys, max-step onboarding completion, and commit cleanup.
+- backend/app/services/instructor/router/professional_info.py
+  Professional-info POST/GET/PATCH routes backed by
+  InstructorInfo.professional_info JSON, status-priority GET selection,
+  under_review gating, pending updates, verified/rejected version creation with
+  deep-copied JSON, max-step onboarding completion, and commit rollback.
+- backend/app/services/instructor/router/identification.py
+  Identification POST/GET/PATCH routes backed by
+  InstructorInfo.identification JSON, identification_type and id_image
+  validation, status-priority GET selection, pending replacement, verified/
+  rejected info versioning with deep-copied JSON, max-step onboarding completion,
+  and MinIO/commit cleanup.
+- backend/app/services/instructor/router/payment_info.py
+  Payment-info POST/GET/PATCH routes backed by InstructorInfo.payment_info
+  JSON, NIG_BANKS/account validation, status-priority GET selection, pending
+  updates, verified/rejected info versioning with deep-copied JSON, and max-step
+  onboarding completion.
 - backend/app/services/instructor/router/__init__.py
-  Re-exports the instructor authentication router.
+  Re-exports the instructor, education, identification, payment-info, and
+  professional-info routers.
 - backend/app/services/instructor/schema/__init__.py
   Strict instructor registration/login/OTP/resend/email-verification/
-  password-reset/profile-picture multipart requests plus registration,
-  accessToken, profile-picture, message, and /me responses.
-- backend/app/services/instructor/google.py
-  Instructor-local Google token exchange, userinfo retrieval, Pydantic response
-  model, and GoogleAuthError.
+  password-reset/profile-picture multipart requests, education/identification
+  forms, payment-info JSON requests with NIG_BANKS validation, plus
+  registration, accessToken, profile-picture, message, and /me responses.
 - backend/app/services/instructor/utils/__init__.py
   Instructor-local password validation, link builders, notification/outbox
   builders, login sessions, Argon2 OTP hashing, expiry checks, OTP/reset token
   helpers, profile-picture upload validation, authenticated instructor ID
-  extraction, uploaded-object cleanup, Google failure redirects, and
-  error/message constants.
+  extraction, uploaded-object cleanup, and error/message constants.
 - backend/app/services/student/model/student.py
   Student SQLModel with AuthMethod, nullable password_hash, auth_method,
   non-null role defaulting to "student", is_suspended, and is_verified.
@@ -1241,15 +1262,14 @@ Relevant Files
   Profile lookup, name updates, multipart upload validation, UUID object keys,
   existing-key overwrite behavior, and MinIO/database failure handling.
 - backend/tests/test_instructor_model.py
-  Instructor, InstructorDetail, ProfessionalInfo, Education, Onboard, and
-  PaymentInfo defaults, nullability, constraints, enum names/values, DegreeType
-  values, Date/Text columns, JSON expertise/social links, and foreign-key
-  targets.
+  Instructor, InstructorInfo, Onboard, and PaymentInfo defaults, nullability,
+  constraints, enum names/values, JSON snapshots, and foreign-key targets.
 - backend/tests/test_instructor_professional_info.py
-  ProfessionalInfo creation on the latest detail, onboarding step/status
-  transitions and SELECT FOR UPDATE, GET/PATCH behavior, column updates,
-  missing detail/info/onboard handling, social-link/gender/expertise/year
-  validation, auth/instructor errors, invalid payloads, and commit rollback.
+  JSON professional-info creation, onboarding max-step completion and SELECT FOR
+  UPDATE, GET status priority/version selection, PATCH under_review 403, pending
+  updates, verified/rejected versioning with deep-copied JSON, fallback source
+  selection, missing info/onboard handling, payload validation, auth errors, and
+  commit rollback.
 - backend/tests/test_instructor_overview.py
   Overview payload/status priority, version ordering, missing/auth/instructor
   errors, 2FA unchanged/updated messages, strict boolean validation, and commit
@@ -1281,9 +1301,23 @@ Relevant Files
   Cover-image upload/overwrite/fallback behavior, strict multipart validation,
   coverimages bucket usage, auth/instructor errors, MinIO and commit failures,
   delete/idempotent behavior, and cleanup.
-- backend/tests/test_instructor_google.py
-  Existing/new/unverified instructor handling, 2FA OTP redirects, dashboard
-  redirects, userinfo fields, Redis/DB failures, and required state.
+- backend/tests/test_instructor_education.py
+  Education creation, JSON storage in InstructorInfo.education, jpg/png
+  certificate uploads, certificate bucket and UUID object keys, 403 conflicts,
+  missing instructor/info/onboard records, form validation, MinIO/commit failure
+  cleanup, auth errors, latest-info selection, and onboarding transitions.
+- backend/tests/test_instructor_identification.py
+  Identification creation, JSON storage in InstructorInfo.identification,
+  jpg/png uploads, identification bucket and UUID object keys, GET priority and
+  version selection, PATCH replacement/creation, verified/rejected versioning
+  with deep-copied JSON, type/extension/size validation, MinIO/commit failure
+  cleanup, auth errors, onboarding transitions, and full-info responses.
+- backend/tests/test_instructor_payment_info.py
+  Payment-info creation and JSON storage, NIG_BANKS membership and
+  canonicalization, 10-digit account validation, GET priority/version selection,
+  PATCH pending updates, verified/rejected versioning with deep-copied JSON,
+  conflicts, missing records, empty payloads, onboarding transitions, auth
+  errors, and commit rollback.
 - backend/tests/test_instructor_verify_email.py
   Successful/idempotent verification, invalid/missing tokens, unknown
   instructors, Redis/commit failures, and strict payloads.
@@ -1369,11 +1403,18 @@ Important Context
 - Instructor 2FA: PATCH /instructor/api/v1/2fa accepts a strict boolean and
   returns already-enabled/disabled or enabled/disabled-successfully messages.
 - Instructor professional info: POST /instructor/api/v1/professional_info is
-  protected, resolves the latest InstructorDetail, creates a ProfessionalInfo
-  row from the Pydantic payload, and returns the payload; existing records return
-  403. PATCH applies optional non-null column updates and returns the full row.
-  GET returns the latest detail's ProfessionalInfo. Missing details or records
-  return 404.
+  protected and JSON-backed. It resolves the latest InstructorInfo, returns 403
+  when professional_info is already set, updates onboarding (completed at
+  onboarding_max_steps (default 4), otherwise not_started -> in_progress),
+  stores the validated payload in
+  InstructorInfo.professional_info, and returns 201 with the full info. GET
+  selects only rows with professional_info set using under_review ->
+  pending_review -> verified -> rejected and version-desc ordering. PATCH
+  requires at least one field (422 otherwise), returns 403 for under_review,
+  updates pending_review in place (404 if professional_info is null), and for
+  verified/rejected creates a new pending_review info with version + 1 and
+  deep-copied professional_info/education/payment_info/identification from the
+  latest verified (fallback rejected) info before applying updates.
 - Instructor profile picture: POST /instructor/api/v1/profile-pic is protected
   and multipart with exactly one .jpg/.jpeg profile_pic field and no extras.
   It creates a UUID key/URL when none exists, otherwise overwrites the existing
@@ -1384,13 +1425,53 @@ Important Context
   profile-pic endpoints using the cover_image field, cover_image_url, and the
   coverimages bucket. The same image rules, overwrite fallback, idempotent delete,
   and 503 failure behavior apply.
-- Instructor Google auth: GET /instructor/api/v1/google uses instructor-local
-  helpers in app/services/instructor/google.py. Existing accounts are verified
-  when needed; new accounts get is_email_verified=true, auth_method=google,
-  role="instructor", and no password hash. 2FA redirects to the OTP challenge;
-  otherwise it creates a session/cookie and redirects to /dashboard. Failures
-  redirect to {app_host}/{state}?msg=google_authentication_failed; missing state
-  returns 422.
+- Instructor education: POST /instructor/api/v1/education is protected and
+  multipart with institution_name, degree_type, field_of_study, and a single
+  certificate_image UploadFile. InstructorEducationForm validates the
+  non-empty .jpg/.jpeg/.png file under 5 MB. It resolves the latest
+  InstructorInfo and returns 403 "Education already exists" when its education
+  JSON field is already set. Otherwise it uploads the certificate to the
+  certificate bucket under a bare UUID object key, stores
+  {institution_name, degree_type, field_of_study, certificate_url} in
+  InstructorInfo.education (no Education row), locks the Onboard row with
+  SELECT FOR UPDATE, increments onboarding_step, and marks
+  completed/is_onboarded=true when the new step reaches onboarding_max_steps
+  (default 4); otherwise
+  not_started becomes in_progress. Success is 201 with the full InstructorInfo;
+  upload failures are 503; commit failures delete the new object.
+- Instructor education lookup/update: GET selects only InstructorInfo rows with
+  education set, in under_review -> pending_review -> verified -> rejected order,
+  using version desc within each status, and returns the full info. PATCH uses
+  the optional education form (at least one field required). under_review is
+  403; pending_review updates education in place (404 if education is null); for
+  verified/rejected it creates a new pending_review info with version+1, deep-
+  copies professional_info/education/payment_info/identification from the latest
+  verified (fallback rejected) info, applies the form, and replaces the
+  certificate under a new UUID key while keeping the old object.
+- Instructor identification: POST /instructor/api/v1/identification is
+  protected and multipart with identification_type (NATIONAL_ID,
+  DRIVERS_LICENCE, INTERNATIONAL_PASSPORT) and a single jpg/jpeg/png id_image up
+  to 5 MB. POST returns 403 when identification is already set; otherwise it
+  uploads to the identification bucket under a bare UUID key, stores
+  {identification_type, id_image_url} in InstructorInfo.identification, updates
+  onboarding (completed at onboarding_max_steps (default 4)), and returns the full info. GET selects
+  only rows with identification set using under_review -> pending_review ->
+  verified -> rejected and version-desc ordering. PATCH requires both fields;
+  under_review is 403, pending_review replaces/creates identification, and
+  verified/rejected creates a new pending_review info with version+1 and deep-
+  copied JSON; old images are kept.
+- Instructor payment info: POST /instructor/api/v1/payment_info is protected and
+  accepts JSON {full_name, account_number, bank}. full_name is trimmed to 200
+  chars, account_number must be exactly 10 digits, and bank is trimmed and
+  matched case-insensitively against NIG_BANKS (commercial, microfinance, and
+  mobile/PSB names), storing the canonical value. POST returns 403 when
+  payment_info is set, otherwise stores {full_name, account_number, bank} in
+  InstructorInfo.payment_info, updates onboarding (completed at onboarding_max_steps (default 4)), and
+  returns the full info. GET selects only rows with payment_info set using
+  under_review -> pending_review -> verified -> rejected and version-desc
+  ordering. PATCH accepts optional fields (empty 422), returns 403 for
+  under_review, merges pending_review JSON (404 if null), and creates a new
+  pending_review info (version+1) with deep-copied JSON for verified/rejected.
 - Instructor current session: GET /instructor/api/v1/me returns {id, email} from
   request.state.user without a database lookup or role. Incomplete or legacy
   sessions return 401 "Invalid authentication session".

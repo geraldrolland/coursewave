@@ -214,7 +214,7 @@ def test_login_wrong_password_returns_generic_401() -> None:
     assert redis.values == {}
 
 
-def test_login_google_only_account_returns_generic_401() -> None:
+def test_login_account_without_password_returns_generic_401() -> None:
     instructor = make_instructor(password=None)
     session = FakeSession(instructor)
     redis = FakeRedis()

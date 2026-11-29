@@ -5,13 +5,14 @@ x-backend-environment: &backend-environment
   APP_HOST: "${APP_HOST:-localhost:3000}"
   DATABASE_URL: "postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-user123}@postgres:5432/coursewave_db"
   AUTO_CREATE_TABLES: "true"
+  ONBOARDING_MAX_STEPS: "4"
 
   JWT_SECRET: "${JWT_SECRET:-dev-jwt-secret}"
   COOKIE_SECRET: "${COOKIE_SECRET:-dev-cookie-secret}"
   ACCESS_TOKEN_EXPIRY: "7m"
   REFRESH_TOKEN_EXPIRY: "7d"
   REFRESH_TOKEN_MAX_AGE_SECONDS: "604800"
-  AUTH_EXCLUDE_PATHS: "/health,/auth/api/v1/token-refresh,/student/api/v1/login,/student/api/v1/register,/student/api/v1/email,/student/api/v1/password-reset,/student/api/v1/verify-email,/student/api/v1/google,/instructor/api/v1/register,/instructor/api/v1/login,/instructor/api/v1/verify-otp,/instructor/api/v1/resend-otp,/instructor/api/v1/google,/instructor/api/v1/verify-email,/instructor/api/v1/email,/instructor/api/v1/password-reset"
+  AUTH_EXCLUDE_PATHS: "/health,/auth/api/v1/token-refresh,/student/api/v1/login,/student/api/v1/register,/student/api/v1/email,/student/api/v1/password-reset,/student/api/v1/verify-email,/student/api/v1/google,/instructor/api/v1/register,/instructor/api/v1/login,/instructor/api/v1/verify-otp,/instructor/api/v1/resend-otp,/instructor/api/v1/verify-email,/instructor/api/v1/email,/instructor/api/v1/password-reset"
 
   GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-GOOGLE_CLIENT_ID_PLACEHOLDER}"
   GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET:-GOOGLE_CLIENT_SECRET_PLACEHOLDER}"
@@ -44,6 +45,8 @@ x-backend-environment: &backend-environment
   MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:-coursewave-secret}"
   MINIO_BUCKET: "${MINIO_BUCKET:-profilepics}"
   MINIO_COVER_BUCKET: "${MINIO_COVER_BUCKET:-coverimages}"
+  MINIO_CERTIFICATE_BUCKET: "${MINIO_CERTIFICATE_BUCKET:-certificate}"
+  MINIO_IDENTIFICATION_BUCKET: "${MINIO_IDENTIFICATION_BUCKET:-identification}"
   MINIO_SECURE: "false"
 
   SENDGRID_API_KEY: "${SENDGRID_API_KEY:-SENDGRID_API_KEY_PLACEHOLDER}"
@@ -156,6 +159,10 @@ services:
         mc anonymous set download local/profilepics
         mc mb --ignore-existing local/coverimages
         mc anonymous set download local/coverimages
+        mc mb --ignore-existing local/certificate
+        mc anonymous set download local/certificate
+        mc mb --ignore-existing local/identification
+        mc anonymous set download local/identification
     networks:
       - coursewave
 

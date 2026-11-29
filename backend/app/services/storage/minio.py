@@ -40,6 +40,20 @@ def build_cover_image_url(settings: Settings, object_key: str) -> str:
     return f"{base_url}/{settings.minio_cover_bucket}/{object_key}"
 
 
+def build_certificate_url(settings: Settings, object_key: str) -> str:
+    """Build the public URL for a stored education certificate."""
+
+    base_url = settings.minio_public_url.rstrip("/")
+    return f"{base_url}/{settings.minio_certificate_bucket}/{object_key}"
+
+
+def build_identification_url(settings: Settings, object_key: str) -> str:
+    """Build the public URL for a stored identification image."""
+
+    base_url = settings.minio_public_url.rstrip("/")
+    return f"{base_url}/{settings.minio_identification_bucket}/{object_key}"
+
+
 def object_key_from_profile_picture_url(
     url: str,
     bucket: str,

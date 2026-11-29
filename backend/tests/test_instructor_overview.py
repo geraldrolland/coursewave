@@ -7,11 +7,11 @@ import pytest
 from app.middleware.auth import MISSING_AUTHORIZATION
 from app.services.instructor.model import (
     Instructor,
-    InstructorDetail,
+    InstructorInfo,
     InstructorVerificationStatus,
 )
 from app.services.instructor.router.instructor import (
-    INSTRUCTOR_DETAIL_NOT_FOUND,
+    INSTRUCTOR_INFO_NOT_FOUND,
     TWO_FA_ALREADY_DISABLED,
     TWO_FA_ALREADY_ENABLED,
     TWO_FA_DISABLED,
@@ -60,10 +60,10 @@ def make_detail(
     instructor: Instructor,
     version: int,
     verification_status: InstructorVerificationStatus,
-) -> InstructorDetail:
+) -> InstructorInfo:
     """Build an instructor detail with the requested version and status."""
 
-    return InstructorDetail(
+    return InstructorInfo(
         instructor_id=instructor.instructor_id,
         version=version,
         verification_status=verification_status,
@@ -166,7 +166,7 @@ def test_overview_returns_404_without_details() -> None:
         )
 
     assert response.status_code == 404
-    assert response.json() == {"detail": INSTRUCTOR_DETAIL_NOT_FOUND}
+    assert response.json() == {"detail": INSTRUCTOR_INFO_NOT_FOUND}
 
 
 def test_overview_requires_authentication() -> None:

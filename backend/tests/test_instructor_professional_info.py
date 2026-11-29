@@ -1,4 +1,4 @@
-"""Tests for instructor professional-info endpoints."""
+"""Tests for instructor professional-info storage and versioning."""
 
 from uuid import UUID, uuid4
 
@@ -6,18 +6,18 @@ import pytest
 
 from app.middleware.auth import MISSING_AUTHORIZATION
 from app.services.instructor.model import (
-    Gender,
     Instructor,
-    InstructorDetail,
+    InstructorInfo,
+    InstructorVerificationStatus,
     Onboard,
     OnboardingStatus,
-    ProfessionalInfo,
 )
 from app.services.instructor.router.professional_info import (
-    INSTRUCTOR_DETAIL_NOT_FOUND,
+    INSTRUCTOR_INFO_NOT_FOUND,
     ONBOARD_NOT_FOUND,
     PROFESSIONAL_INFO_ALREADY_EXISTS,
     PROFESSIONAL_INFO_NOT_FOUND,
+    PROFESSIONAL_INFO_UNDER_REVIEW,
 )
 from app.services.instructor.utils import (
     INSTRUCTOR_NOT_FOUND,
@@ -26,13 +26,12 @@ from app.services.instructor.utils import (
 from tests.fakes import FakeRedis
 from tests.helpers import access_token, auth_headers, seed_session
 from tests.instructor_fakes import (
-    DEFAULT_EMAIL,
     FakeInstructorSession,
     instructor_client,
     make_instructor,
 )
 
-PROFESSIONAL_INFO_PATH = "/instructor/api/v1/professional_info"
+PROFILE_PATH = "/instructor/api/v1/professional_info"
 
 
 def profile_headers() -> dict[str, str]:
@@ -62,7 +61,6 @@ def profile_payload(**overrides: object) -> dict[str, object]:
 
     payload: dict[str, object] = {
         "first_name": "Ada",
-        "middle_name": "Augusta",
         "last_name": "Lovelace",
         "gender": "female",
         "country_of_residence": "United Kingdom",
@@ -70,59 +68,49 @@ def profile_payload(**overrides: object) -> dict[str, object]:
         "city": "London",
         "bio": "Mathematician and writer.",
         "headline": "Software engineer",
-        "expertise": ["software engineering", "AI engineering"],
+        "expertise": ["tech", "science"],
         "years_of_exp": 10,
         "current_occupation": "Engineer",
-        "company": "CourseWave",
         "social_links": [
             {"linkedin": "https://www.linkedin.com/in/ada"},
-            {"x": "https://x.com/ada"},
         ],
     }
     payload.update(overrides)
     return payload
 
 
-def make_detail(instructor: Instructor) -> InstructorDetail:
-    """Build an instructor detail record."""
-
-    return InstructorDetail(instructor_id=instructor.instructor_id)
-
-
-def make_professional_info(
+def make_info(
     instructor_id: UUID,
-    detail: InstructorDetail,
-) -> ProfessionalInfo:
-    """Build a professional-info model row."""
+    *,
+    version: int = 1,
+    status: InstructorVerificationStatus = (
+        InstructorVerificationStatus.PENDING_REVIEW
+    ),
+    professional_info: dict[str, object] | None = None,
+    education: dict[str, object] | None = None,
+    payment_info: dict[str, object] | None = None,
+    identification: dict[str, object] | None = None,
+) -> InstructorInfo:
+    """Build an instructor info record for professional-info tests."""
 
-    payload = profile_payload()
-    return ProfessionalInfo(
+    return InstructorInfo(
         instructor_id=instructor_id,
-        instructor_detail_id=detail.id,
-        first_name=str(payload["first_name"]),
-        middle_name=str(payload["middle_name"]),
-        last_name=str(payload["last_name"]),
-        gender=Gender.FEMALE,
-        country_of_residence=str(payload["country_of_residence"]),
-        state=str(payload["state"]),
-        city=str(payload["city"]),
-        bio=str(payload["bio"]),
-        headline=str(payload["headline"]),
-        expertise=list(payload["expertise"]),  # type: ignore[arg-type]
-        years_of_exp=int(payload["years_of_exp"]),  # type: ignore[arg-type]
-        current_occupation=str(payload["current_occupation"]),
-        company=str(payload["company"]),
-        social_links=list(payload["social_links"]),  # type: ignore[arg-type]
+        version=version,
+        verification_status=status,
+        professional_info=professional_info,
+        education=education,
+        payment_info=payment_info,
+        identification=identification,
     )
 
 
-def test_create_professional_info_uses_latest_detail() -> None:
+def test_create_professional_info_stores_json_and_returns_info() -> None:
     instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
+    info = InstructorInfo(instructor_id=instructor.instructor_id)
     onboard = Onboard(instructor_id=instructor.instructor_id)
     session = FakeInstructorSession(
         instructor,
-        detail=detail,
+        detail=info,
         onboard=onboard,
     )
     redis = FakeRedis()
@@ -130,144 +118,139 @@ def test_create_professional_info_uses_latest_detail() -> None:
 
     with instructor_client(session, redis) as client:
         response = client.post(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
             headers=profile_headers(),
             json=profile_payload(),
         )
 
-    assert response.status_code == 200
-    assert response.json() == profile_payload()
-    professional_info = next(
-        model
-        for model in session.added
-        if isinstance(model, ProfessionalInfo)
+    assert response.status_code == 201
+    payload = response.json()
+    assert set(payload) == {
+        "id",
+        "instructor_id",
+        "verification_status",
+        "version",
+        "professional_info",
+        "education",
+        "payment_info",
+        "identification",
+        "created_at",
+        "updated_at",
+    }
+    assert payload["id"] == str(info.id)
+    profile = payload["professional_info"]
+    assert profile["first_name"] == "Ada"
+    assert profile["last_name"] == "Lovelace"
+    assert profile["gender"] == "female"
+    assert profile["expertise"] == ["tech", "science"]
+    assert profile["years_of_exp"] == 10
+    assert profile["social_links"][0]["linkedin"].startswith(
+        "https://www.linkedin.com/in/ada"
     )
-    assert professional_info.instructor_id == instructor.instructor_id
-    assert professional_info.instructor_detail_id == detail.id
-    assert professional_info.gender is Gender.FEMALE
-    assert professional_info.expertise == [
-        "software engineering",
-        "AI engineering",
-    ]
-    assert professional_info.social_links == profile_payload()["social_links"]
+    assert info.professional_info == profile
+    assert session.added == []
     assert onboard.onboarding_step == 1
     assert onboard.onboarding_status is OnboardingStatus.IN_PROGRESS
-    assert onboard.is_onboarded is False
     assert session.commits == 1
-    statements = [str(statement) for statement in session.executed]
-    assert any(
-        "order by instructor_detail.version desc, "
-        "instructor_detail.created_at desc" in statement.lower()
-        for statement in statements
-    )
-    assert any(
-        "onboard" in statement and "FOR UPDATE" in statement
-        for statement in statements
-    )
 
 
-def test_create_professional_info_rejects_existing_record() -> None:
+def test_create_professional_info_rejects_existing_info() -> None:
     instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
+    info = InstructorInfo(
+        instructor_id=instructor.instructor_id,
+        professional_info={"first_name": "Existing"},
+    )
     onboard = Onboard(instructor_id=instructor.instructor_id)
     session = FakeInstructorSession(
         instructor,
-        detail=detail,
+        detail=info,
         onboard=onboard,
-        professional_info=make_professional_info(
-            instructor.instructor_id,
-            detail,
-        ),
     )
     redis = FakeRedis()
     seed_instructor_session(redis, instructor)
 
     with instructor_client(session, redis) as client:
         response = client.post(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
             headers=profile_headers(),
             json=profile_payload(),
         )
 
     assert response.status_code == 403
     assert response.json() == {
-        "detail": PROFESSIONAL_INFO_ALREADY_EXISTS
+        "detail": PROFESSIONAL_INFO_ALREADY_EXISTS,
     }
-    assert session.added == []
+    assert info.professional_info == {"first_name": "Existing"}
     assert session.commits == 0
     assert onboard.onboarding_step == 0
-    assert onboard.onboarding_status is OnboardingStatus.NOT_STARTED
 
 
-def test_create_professional_info_requires_detail() -> None:
+def test_create_professional_info_completes_onboarding_at_max_steps() -> None:
     instructor = make_instructor(password=None)
-    session = FakeInstructorSession(instructor)
+    info = InstructorInfo(instructor_id=instructor.instructor_id)
+    onboard = Onboard(
+        instructor_id=instructor.instructor_id,
+        onboarding_step=3,
+    )
+    session = FakeInstructorSession(
+        instructor,
+        detail=info,
+        onboard=onboard,
+    )
     redis = FakeRedis()
     seed_instructor_session(redis, instructor)
 
     with instructor_client(session, redis) as client:
         response = client.post(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
             headers=profile_headers(),
             json=profile_payload(),
         )
 
-    assert response.status_code == 404
-    assert response.json() == {"detail": INSTRUCTOR_DETAIL_NOT_FOUND}
+    assert response.status_code == 201
+    assert onboard.onboarding_step == 4
+    assert onboard.onboarding_status is OnboardingStatus.COMPLETED
+    assert onboard.is_onboarded is True
 
 
-def test_create_professional_info_requires_authentication() -> None:
+def test_create_professional_info_preserves_in_progress_status() -> None:
     instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(instructor, detail=detail)
-    redis = FakeRedis()
-
-    with instructor_client(session, redis) as client:
-        response = client.post(
-            PROFESSIONAL_INFO_PATH,
-            json=profile_payload(),
-        )
-
-    assert response.status_code == 401
-    assert response.json() == {"detail": MISSING_AUTHORIZATION}
-
-
-def test_create_professional_info_rejects_incomplete_session() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(instructor, detail=detail)
-    redis = FakeRedis()
-    seed_session(
-        redis,
-        user={"email": instructor.email, "role": "instructor"},
+    info = InstructorInfo(instructor_id=instructor.instructor_id)
+    onboard = Onboard(
+        instructor_id=instructor.instructor_id,
+        onboarding_step=2,
+        onboarding_status=OnboardingStatus.IN_PROGRESS,
     )
+    session = FakeInstructorSession(
+        instructor,
+        detail=info,
+        onboard=onboard,
+    )
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
 
     with instructor_client(session, redis) as client:
         response = client.post(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
             headers=profile_headers(),
             json=profile_payload(),
         )
 
-    assert response.status_code == 401
-    assert response.json() == {"detail": INVALID_AUTH_SESSION}
+    assert response.status_code == 201
+    assert onboard.onboarding_step == 3
+    assert onboard.onboarding_status is OnboardingStatus.IN_PROGRESS
 
 
-def test_create_professional_info_returns_404_for_unknown_instructor() -> None:
-    session = FakeInstructorSession()
+def test_create_professional_info_missing_instructor_returns_404() -> None:
+    instructor = make_instructor(password=None)
+    session = FakeInstructorSession(instructor)
+    session.instructor = None
     redis = FakeRedis()
-    seed_session(
-        redis,
-        user={
-            "id": str(uuid4()),
-            "email": DEFAULT_EMAIL,
-            "role": "instructor",
-        },
-    )
+    seed_instructor_session(redis, instructor)
 
     with instructor_client(session, redis) as client:
         response = client.post(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
             headers=profile_headers(),
             json=profile_payload(),
         )
@@ -276,105 +259,67 @@ def test_create_professional_info_returns_404_for_unknown_instructor() -> None:
     assert response.json() == {"detail": INSTRUCTOR_NOT_FOUND}
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"first_name": None},
-        {"last_name": None},
-        {"gender": "MALE"},
-        {"gender": "unknown"},
-        {"country_of_residence": None},
-        {"state": None},
-        {"city": None},
-        {"bio": None},
-        {"bio": "x" * 1001},
-        {"headline": None},
-        {"expertise": []},
-        {"expertise": ["software engineering", " "]},
-        {"years_of_exp": 0},
-        {"years_of_exp": -1},
-        {"current_occupation": None},
-        {"social_links": []},
-        {"social_links": [{}]},
-        {"social_links": [{"linkedin": "not-a-url"}]},
-        {"extra": "field"},
-    ],
-)
-def test_create_professional_info_rejects_invalid_payloads(
-    overrides: dict[str, object],
-) -> None:
+def test_create_professional_info_missing_info_returns_404() -> None:
     instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(instructor, detail=detail)
+    session = FakeInstructorSession(instructor, details=[])
     redis = FakeRedis()
     seed_instructor_session(redis, instructor)
 
     with instructor_client(session, redis) as client:
         response = client.post(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json=profile_payload(**overrides),
-        )
-
-    assert response.status_code == 422
-    assert session.added == []
-    assert session.commits == 0
-
-
-def test_create_professional_info_commit_failure_rolls_back() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(
-        instructor,
-        detail=detail,
-        onboard=Onboard(instructor_id=instructor.instructor_id),
-    )
-    session.commit_error = RuntimeError("database unavailable")
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.post(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
             headers=profile_headers(),
             json=profile_payload(),
         )
 
-    assert response.status_code == 500
-    assert session.rollbacks == 1
+    assert response.status_code == 404
+    assert response.json() == {"detail": INSTRUCTOR_INFO_NOT_FOUND}
 
 
-def test_create_professional_info_requires_onboard_record() -> None:
+def test_create_professional_info_missing_onboard_returns_404() -> None:
     instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(instructor, detail=detail)
+    info = InstructorInfo(instructor_id=instructor.instructor_id)
+    session = FakeInstructorSession(
+        instructor,
+        detail=info,
+        onboard=None,
+    )
     redis = FakeRedis()
     seed_instructor_session(redis, instructor)
 
     with instructor_client(session, redis) as client:
         response = client.post(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
             headers=profile_headers(),
             json=profile_payload(),
         )
 
     assert response.status_code == 404
     assert response.json() == {"detail": ONBOARD_NOT_FOUND}
-    assert session.added == []
+    assert info.professional_info is None
     assert session.commits == 0
 
 
-def test_create_professional_info_completes_onboarding_at_step_six() -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"first_name": "Ada"},
+        profile_payload(gender="invalid"),
+        profile_payload(expertise=[]),
+        profile_payload(years_of_exp=0),
+        profile_payload(first_name=""),
+    ],
+)
+def test_create_professional_info_rejects_invalid_payloads(
+    payload: dict[str, object],
+) -> None:
     instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    onboard = Onboard(
-        instructor_id=instructor.instructor_id,
-        onboarding_step=5,
-        onboarding_status=OnboardingStatus.NOT_STARTED,
-    )
+    info = InstructorInfo(instructor_id=instructor.instructor_id)
+    onboard = Onboard(instructor_id=instructor.instructor_id)
     session = FakeInstructorSession(
         instructor,
-        detail=detail,
+        detail=info,
         onboard=onboard,
     )
     redis = FakeRedis()
@@ -382,316 +327,563 @@ def test_create_professional_info_completes_onboarding_at_step_six() -> None:
 
     with instructor_client(session, redis) as client:
         response = client.post(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
             headers=profile_headers(),
-            json=profile_payload(),
-        )
-
-    assert response.status_code == 200
-    assert onboard.onboarding_step == 6
-    assert onboard.onboarding_status is OnboardingStatus.COMPLETED
-    assert onboard.is_onboarded is True
-    assert session.commits == 1
-
-
-@pytest.mark.parametrize(
-    ("status", "step", "is_onboarded"),
-    [
-        (OnboardingStatus.IN_PROGRESS, 1, False),
-        (OnboardingStatus.COMPLETED, 2, True),
-    ],
-)
-def test_create_professional_info_preserves_existing_onboard_status(
-    status: OnboardingStatus,
-    step: int,
-    is_onboarded: bool,
-) -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    onboard = Onboard(
-        instructor_id=instructor.instructor_id,
-        onboarding_step=step,
-        onboarding_status=status,
-        is_onboarded=is_onboarded,
-    )
-    session = FakeInstructorSession(
-        instructor,
-        detail=detail,
-        onboard=onboard,
-    )
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.post(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json=profile_payload(),
-        )
-
-    assert response.status_code == 200
-    assert onboard.onboarding_step == step + 1
-    assert onboard.onboarding_status is status
-    assert onboard.is_onboarded is is_onboarded
-    assert session.commits == 1
-
-
-def test_get_professional_info_returns_stored_record() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(
-        instructor,
-        detail=detail,
-        professional_info=make_professional_info(instructor.instructor_id, detail),
-    )
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.get(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-        )
-
-    assert response.status_code == 200
-    assert response.json() == profile_payload()
-    assert session.commits == 0
-
-
-def test_get_professional_info_requires_detail() -> None:
-    instructor = make_instructor(password=None)
-    session = FakeInstructorSession(instructor)
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.get(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-        )
-
-    assert response.status_code == 404
-    assert response.json() == {"detail": INSTRUCTOR_DETAIL_NOT_FOUND}
-
-
-def test_get_professional_info_returns_404_when_not_set() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(instructor, detail=detail)
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.get(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-        )
-
-    assert response.status_code == 404
-    assert response.json() == {"detail": PROFESSIONAL_INFO_NOT_FOUND}
-
-
-def test_update_professional_info_updates_only_supplied_fields() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    professional_info = make_professional_info(instructor.instructor_id, detail)
-    session = FakeInstructorSession(
-        instructor,
-        detail=detail,
-        professional_info=professional_info,
-    )
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.patch(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json={"first_name": "Grace"},
-        )
-
-    expected = {**profile_payload(), "first_name": "Grace"}
-    assert response.status_code == 200
-    assert response.json() == expected
-    assert professional_info.first_name == "Grace"
-    assert professional_info.last_name == "Lovelace"
-    assert session.commits == 1
-
-
-def test_update_professional_info_updates_multiple_fields() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    professional_info = make_professional_info(instructor.instructor_id, detail)
-    session = FakeInstructorSession(
-        instructor,
-        detail=detail,
-        professional_info=professional_info,
-    )
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-    updates = {
-        "middle_name": "Byron",
-        "gender": "male",
-        "expertise": ["mathematics"],
-        "years_of_exp": 12,
-        "company": "Analytical Engines",
-        "social_links": [{"linkedin": "https://www.linkedin.com/in/grace"}],
-    }
-
-    with instructor_client(session, redis) as client:
-        response = client.patch(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json=updates,
-        )
-
-    expected = {**profile_payload(), **updates}
-    assert response.status_code == 200
-    assert response.json() == expected
-    assert professional_info.gender is Gender.MALE
-    assert professional_info.years_of_exp == 12
-    assert session.commits == 1
-
-
-def test_update_professional_info_empty_payload_returns_full_record() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(
-        instructor,
-        detail=detail,
-        professional_info=make_professional_info(instructor.instructor_id, detail),
-    )
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.patch(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json={},
-        )
-
-    assert response.status_code == 200
-    assert response.json() == profile_payload()
-    assert session.commits == 1
-
-
-def test_update_professional_info_ignores_explicit_nulls() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(
-        instructor,
-        detail=detail,
-        professional_info=make_professional_info(instructor.instructor_id, detail),
-    )
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.patch(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json={"first_name": None, "company": None},
-        )
-
-    assert response.status_code == 200
-    assert response.json() == profile_payload()
-
-
-def test_update_professional_info_requires_detail() -> None:
-    instructor = make_instructor(password=None)
-    session = FakeInstructorSession(instructor)
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.patch(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json={"first_name": "Grace"},
-        )
-
-    assert response.status_code == 404
-    assert response.json() == {"detail": INSTRUCTOR_DETAIL_NOT_FOUND}
-
-
-def test_update_professional_info_returns_404_when_not_set() -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(instructor, detail=detail)
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.patch(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json={"first_name": "Grace"},
-        )
-
-    assert response.status_code == 404
-    assert response.json() == {"detail": PROFESSIONAL_INFO_NOT_FOUND}
-
-
-@pytest.mark.parametrize(
-    "updates",
-    [
-        {"first_name": ""},
-        {"gender": "MALE"},
-        {"gender": "unknown"},
-        {"bio": "x" * 1001},
-        {"expertise": []},
-        {"expertise": [" "]},
-        {"years_of_exp": 0},
-        {"years_of_exp": -1},
-        {"social_links": []},
-        {"social_links": [{}]},
-        {"social_links": [{"linkedin": "not-a-url"}]},
-        {"extra": "field"},
-    ],
-)
-def test_update_professional_info_rejects_invalid_payloads(
-    updates: dict[str, object],
-) -> None:
-    instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
-    session = FakeInstructorSession(
-        instructor,
-        detail=detail,
-        professional_info=make_professional_info(instructor.instructor_id, detail),
-    )
-    redis = FakeRedis()
-    seed_instructor_session(redis, instructor)
-
-    with instructor_client(session, redis) as client:
-        response = client.patch(
-            PROFESSIONAL_INFO_PATH,
-            headers=profile_headers(),
-            json=updates,
+            json=payload,
         )
 
     assert response.status_code == 422
+    assert info.professional_info is None
     assert session.commits == 0
 
 
-def test_update_professional_info_commit_failure_rolls_back() -> None:
+def test_create_professional_info_requires_authentication() -> None:
     instructor = make_instructor(password=None)
-    detail = make_detail(instructor)
+    session = FakeInstructorSession(instructor)
+    redis = FakeRedis()
+
+    with instructor_client(session, redis) as client:
+        response = client.post(PROFILE_PATH, json=profile_payload())
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": MISSING_AUTHORIZATION}
+
+
+def test_create_professional_info_rejects_incomplete_session() -> None:
+    instructor = make_instructor(password=None)
+    session = FakeInstructorSession(instructor)
+    redis = FakeRedis()
+    seed_session(
+        redis,
+        user={"id": "", "email": instructor.email, "role": "instructor"},
+    )
+
+    with instructor_client(session, redis) as client:
+        response = client.post(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json=profile_payload(),
+        )
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": INVALID_AUTH_SESSION}
+
+
+def test_create_professional_info_commit_failure_rolls_back() -> None:
+    instructor = make_instructor(password=None)
+    info = InstructorInfo(instructor_id=instructor.instructor_id)
+    onboard = Onboard(instructor_id=instructor.instructor_id)
     session = FakeInstructorSession(
         instructor,
-        detail=detail,
-        professional_info=make_professional_info(instructor.instructor_id, detail),
+        detail=info,
+        onboard=onboard,
     )
     session.commit_error = RuntimeError("database unavailable")
     redis = FakeRedis()
     seed_instructor_session(redis, instructor)
 
     with instructor_client(session, redis) as client:
+        response = client.post(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json=profile_payload(),
+        )
+
+    assert response.status_code == 500
+    assert session.rollbacks == 1
+
+
+def test_get_professional_info_uses_status_priority() -> None:
+    instructor = make_instructor(password=None)
+    under_review = make_info(
+        instructor.instructor_id,
+        version=1,
+        status=InstructorVerificationStatus.UNDER_REVIEW,
+        professional_info={"first_name": "Under"},
+    )
+    pending = make_info(
+        instructor.instructor_id,
+        version=7,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info={"first_name": "Pending"},
+    )
+    verified = make_info(
+        instructor.instructor_id,
+        version=9,
+        status=InstructorVerificationStatus.VERIFIED,
+        professional_info={"first_name": "Verified"},
+    )
+    session = FakeInstructorSession(
+        instructor,
+        details=[under_review, pending, verified],
+    )
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.get(
+            PROFILE_PATH,
+            headers=profile_headers(),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(under_review.id)
+    assert (
+        response.json()["professional_info"]["first_name"] == "Under"
+    )
+
+
+def test_get_professional_info_prefers_pending_and_latest_version() -> None:
+    instructor = make_instructor(password=None)
+    pending_old = make_info(
+        instructor.instructor_id,
+        version=3,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info={"first_name": "Pending Old"},
+    )
+    pending_new = make_info(
+        instructor.instructor_id,
+        version=6,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info={"first_name": "Pending New"},
+    )
+    verified = make_info(
+        instructor.instructor_id,
+        version=9,
+        status=InstructorVerificationStatus.VERIFIED,
+        professional_info={"first_name": "Verified"},
+    )
+    session = FakeInstructorSession(
+        instructor,
+        details=[pending_old, pending_new, verified],
+    )
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.get(
+            PROFILE_PATH,
+            headers=profile_headers(),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(pending_new.id)
+
+
+def test_get_professional_info_skips_infos_without_professional_info() -> None:
+    instructor = make_instructor(password=None)
+    under_review = make_info(
+        instructor.instructor_id,
+        version=8,
+        status=InstructorVerificationStatus.UNDER_REVIEW,
+        professional_info=None,
+    )
+    pending = make_info(
+        instructor.instructor_id,
+        version=6,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info={"first_name": "Pending"},
+    )
+    session = FakeInstructorSession(
+        instructor,
+        details=[under_review, pending],
+    )
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.get(
+            PROFILE_PATH,
+            headers=profile_headers(),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(pending.id)
+
+
+def test_get_professional_info_missing_returns_404() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        status=InstructorVerificationStatus.VERIFIED,
+        professional_info=None,
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.get(
+            PROFILE_PATH,
+            headers=profile_headers(),
+        )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": PROFESSIONAL_INFO_NOT_FOUND}
+
+
+def test_get_professional_info_requires_authentication() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        professional_info={"first_name": "Ada"},
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    redis = FakeRedis()
+
+    with instructor_client(session, redis) as client:
+        response = client.get(PROFILE_PATH)
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": MISSING_AUTHORIZATION}
+
+
+def test_update_professional_info_pending_updates_json() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info=profile_payload(),
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
         response = client.patch(
-            PROFESSIONAL_INFO_PATH,
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json={"first_name": "Grace", "years_of_exp": 12},
+        )
+
+    assert response.status_code == 200
+    profile = response.json()["professional_info"]
+    assert profile["first_name"] == "Grace"
+    assert profile["years_of_exp"] == 12
+    assert profile["last_name"] == "Lovelace"
+    assert profile["expertise"] == ["tech", "science"]
+    assert info.professional_info == profile
+    assert session.added == []
+    assert session.commits == 1
+
+
+def test_update_professional_info_pending_without_info_returns_404() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info=None,
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json={"first_name": "Grace"},
+        )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": PROFESSIONAL_INFO_NOT_FOUND}
+    assert session.commits == 0
+
+
+def test_update_professional_info_under_review_returns_403() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        status=InstructorVerificationStatus.UNDER_REVIEW,
+        professional_info=profile_payload(),
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json={"first_name": "Grace"},
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": PROFESSIONAL_INFO_UNDER_REVIEW}
+    assert session.added == []
+    assert session.commits == 0
+
+
+def test_update_professional_info_verified_creates_new_info() -> None:
+    instructor = make_instructor(password=None)
+    latest = make_info(
+        instructor.instructor_id,
+        version=3,
+        status=InstructorVerificationStatus.VERIFIED,
+        professional_info=profile_payload(),
+        education={"institution_name": "University"},
+        payment_info={"bank": "Example Bank"},
+        identification={"type": "passport"},
+    )
+    session = FakeInstructorSession(instructor, details=[latest])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json={"headline": "Principal Engineer"},
+        )
+
+    assert response.status_code == 200
+    new_info = next(
+        item for item in session.added if isinstance(item, InstructorInfo)
+    )
+    assert new_info.version == 4
+    assert (
+        new_info.verification_status
+        is InstructorVerificationStatus.PENDING_REVIEW
+    )
+    assert new_info.professional_info["headline"] == "Principal Engineer"
+    assert new_info.professional_info["first_name"] == "Ada"
+    assert new_info.education == latest.education
+    assert new_info.payment_info == latest.payment_info
+    assert new_info.identification == latest.identification
+    assert response.json()["id"] == str(new_info.id)
+    assert session.commits == 1
+
+
+def test_update_professional_info_rejected_copies_verified_source() -> None:
+    instructor = make_instructor(password=None)
+    verified = make_info(
+        instructor.instructor_id,
+        version=4,
+        status=InstructorVerificationStatus.VERIFIED,
+        professional_info=profile_payload(
+            first_name="Verified",
+            headline="Verified Headline",
+        ),
+    )
+    rejected = make_info(
+        instructor.instructor_id,
+        version=5,
+        status=InstructorVerificationStatus.REJECTED,
+        professional_info=profile_payload(
+            first_name="Rejected",
+            headline="Rejected Headline",
+        ),
+    )
+    session = FakeInstructorSession(
+        instructor,
+        details=[verified, rejected],
+    )
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json={"city": "Cambridge"},
+        )
+
+    assert response.status_code == 200
+    new_info = next(
+        item for item in session.added if isinstance(item, InstructorInfo)
+    )
+    assert new_info.version == 6
+    assert new_info.professional_info["first_name"] == "Verified"
+    assert new_info.professional_info["headline"] == "Verified Headline"
+    assert new_info.professional_info["city"] == "Cambridge"
+    assert session.commits == 1
+
+
+def test_update_professional_info_rejected_falls_back_to_rejected() -> None:
+    instructor = make_instructor(password=None)
+    rejected = make_info(
+        instructor.instructor_id,
+        version=5,
+        status=InstructorVerificationStatus.REJECTED,
+        professional_info=profile_payload(
+            first_name="Rejected",
+            headline="Rejected Headline",
+        ),
+    )
+    session = FakeInstructorSession(instructor, details=[rejected])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json={"city": "Cambridge"},
+        )
+
+    assert response.status_code == 200
+    new_info = next(
+        item for item in session.added if isinstance(item, InstructorInfo)
+    )
+    assert new_info.version == 6
+    assert new_info.professional_info["first_name"] == "Rejected"
+    assert new_info.professional_info["city"] == "Cambridge"
+    assert session.commits == 1
+
+
+def test_update_professional_info_empty_payload_returns_422() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info=profile_payload(),
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json={},
+        )
+
+    assert response.status_code == 422
+    assert session.commits == 0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"gender": "invalid"},
+        {"first_name": ""},
+        {"expertise": []},
+        {"years_of_exp": 0},
+        {"social_links": []},
+    ],
+)
+def test_update_professional_info_rejects_invalid_payloads(
+    payload: dict[str, object],
+) -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info=profile_payload(),
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json=payload,
+        )
+
+    assert response.status_code == 422
+    assert session.commits == 0
+
+
+def test_update_professional_info_missing_info_returns_404() -> None:
+    instructor = make_instructor(password=None)
+    session = FakeInstructorSession(instructor, details=[])
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            headers=profile_headers(),
+            json={"first_name": "Grace"},
+        )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": INSTRUCTOR_INFO_NOT_FOUND}
+
+
+def test_update_professional_info_commit_failure_rolls_back() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info=profile_payload(),
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    session.commit_error = RuntimeError("database unavailable")
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
             headers=profile_headers(),
             json={"first_name": "Grace"},
         )
 
     assert response.status_code == 500
     assert session.rollbacks == 1
+
+
+def test_update_professional_info_requires_authentication() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info=profile_payload(),
+    )
+    session = FakeInstructorSession(instructor, details=[info])
+    redis = FakeRedis()
+
+    with instructor_client(session, redis) as client:
+        response = client.patch(
+            PROFILE_PATH,
+            json={"first_name": "Grace"},
+        )
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": MISSING_AUTHORIZATION}
+
+
+def test_professional_info_latest_info_selection() -> None:
+    instructor = make_instructor(password=None)
+    older = make_info(
+        instructor.instructor_id,
+        version=1,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info=profile_payload(first_name="Older"),
+    )
+    latest = make_info(
+        instructor.instructor_id,
+        version=2,
+        status=InstructorVerificationStatus.PENDING_REVIEW,
+        professional_info=profile_payload(first_name="Latest"),
+    )
+    session = FakeInstructorSession(
+        instructor,
+        details=[older, latest],
+    )
+    redis = FakeRedis()
+    seed_instructor_session(redis, instructor)
+
+    with instructor_client(session, redis) as client:
+        response = client.get(
+            PROFILE_PATH,
+            headers=profile_headers(),
+        )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(latest.id)
+
+
+def test_professional_info_uuid_type() -> None:
+    instructor = make_instructor(password=None)
+    info = make_info(
+        instructor.instructor_id,
+        professional_info={"first_name": "Ada"},
+    )
+
+    assert isinstance(info.id, UUID)
+    assert isinstance(uuid4(), UUID)

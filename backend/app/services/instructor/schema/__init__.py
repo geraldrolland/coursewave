@@ -1,7 +1,8 @@
 """Request and response schemas for the instructor service."""
 
+from datetime import datetime
 from pathlib import PurePath
-from typing import Literal, Self
+from typing import Any, Literal, Self
 from uuid import UUID
 
 from fastapi import UploadFile
@@ -16,7 +17,10 @@ from pydantic import (
     model_validator,
 )
 
-from app.services.instructor.model import InstructorVerificationStatus
+from app.services.instructor.model import (
+    DegreeType,
+    InstructorVerificationStatus,
+)
 from app.services.instructor.utils import (
     _normalize_email,
     _normalize_token,
@@ -29,6 +33,72 @@ INSTRUCTOR_PROFILE_PICTURE_CONTENT_TYPES = {
     ".jpeg": "image/jpeg",
 }
 INSTRUCTOR_PROFILE_PICTURE_MAX_BYTES = 5 * 1024 * 1024
+
+EDUCATION_CERTIFICATE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
+EDUCATION_CERTIFICATE_CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+}
+EDUCATION_CERTIFICATE_MAX_BYTES = 5 * 1024 * 1024
+
+IDENTIFICATION_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
+IDENTIFICATION_IMAGE_CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+}
+IDENTIFICATION_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+
+NIG_BANKS: tuple[str, ...] = (
+    "9 Payment Service Bank",
+    "Access Bank",
+    "Airtel SmartCash PSB",
+    "Carbon",
+    "Citibank Nigeria",
+    "Ecobank Nigeria",
+    "Eyowo",
+    "FairMoney Microfinance Bank",
+    "Fidelity Bank",
+    "First Bank of Nigeria",
+    "First City Monument Bank",
+    "Globus Bank",
+    "Guaranty Trust Bank",
+    "Hope Payment Service Bank",
+    "Jaiz Bank",
+    "Keystone Bank",
+    "Kuda Microfinance Bank",
+    "Lotus Bank",
+    "Mint Microfinance Bank",
+    "Moniepoint MFB",
+    "Money Master PSB",
+    "MTN MoMo PSB",
+    "Opay Digital Services",
+    "Optimus Bank",
+    "Paga",
+    "PalmPay",
+    "Parallex Bank",
+    "Polaris Bank",
+    "Premium Trust Bank",
+    "Providus Bank",
+    "Rubies MFB",
+    "Sparkle Microfinance Bank",
+    "Stanbic IBTC Bank",
+    "Standard Chartered Bank",
+    "Sterling Bank",
+    "SunTrust Bank",
+    "TAJBank",
+    "Titan Trust Bank",
+    "Union Bank of Nigeria",
+    "United Bank for Africa",
+    "Unity Bank",
+    "VBank",
+    "Wema Bank",
+    "Zenith Bank",
+)
+NIG_BANK_BY_CASEFOLD = {
+    bank.casefold(): bank for bank in NIG_BANKS
+}
 
 
 def _validate_instructor_image(upload: UploadFile) -> None:
@@ -330,6 +400,294 @@ class InstructorCoverImageResponse(BaseModel):
     cover_image_url: str
 
 
+def _validate_certificate_upload(upload: UploadFile) -> UploadFile:
+    """Validate an education certificate upload."""
+
+    filename = (upload.filename or "").strip()
+    if not filename:
+        raise ValueError("Certificate image filename cannot be empty")
+
+    extension = PurePath(filename).suffix.lower()
+    if extension not in EDUCATION_CERTIFICATE_EXTENSIONS:
+        raise ValueError(
+            "Certificate image must be a .jpg, .jpeg, or .png file"
+        )
+
+    if upload.size is None:
+        raise ValueError("Certificate image size cannot be determined")
+
+    if upload.size <= 0:
+        raise ValueError("Certificate image cannot be empty")
+
+    if upload.size >= EDUCATION_CERTIFICATE_MAX_BYTES:
+        raise ValueError("Certificate image must be smaller than 5 MB")
+
+    return upload
+
+
+def _validate_identification_image(upload: UploadFile) -> UploadFile:
+    """Validate an identification image upload."""
+
+    filename = (upload.filename or "").strip()
+    if not filename:
+        raise ValueError("Identification image filename cannot be empty")
+
+    extension = PurePath(filename).suffix.lower()
+    if extension not in IDENTIFICATION_IMAGE_EXTENSIONS:
+        raise ValueError(
+            "Identification image must be a .jpg, .jpeg, or .png file"
+        )
+
+    if upload.size is None:
+        raise ValueError("Identification image size cannot be determined")
+
+    if upload.size <= 0:
+        raise ValueError("Identification image cannot be empty")
+
+    if upload.size > IDENTIFICATION_IMAGE_MAX_BYTES:
+        raise ValueError(
+            "Identification image must be 5 MB or smaller"
+        )
+
+    return upload
+
+
+class InstructorEducationForm(BaseModel):
+    """Multipart form accepted by the instructor education endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    institution_name: str = Field(min_length=1, max_length=255)
+    degree_type: DegreeType
+    field_of_study: str = Field(min_length=1, max_length=255)
+    certificate_image: UploadFile
+
+    @field_validator("institution_name", "field_of_study")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Field cannot be empty")
+        return value
+
+    @field_validator("certificate_image")
+    @classmethod
+    def validate_certificate_image(cls, value: UploadFile) -> UploadFile:
+        return _validate_certificate_upload(value)
+
+    @property
+    def certificate_extension(self) -> str:
+        """Return the normalized certificate file extension."""
+
+        return PurePath(self.certificate_image.filename or "").suffix.lower()
+
+    @property
+    def certificate_content_type(self) -> str:
+        """Return the certificate content type from its extension."""
+
+        return EDUCATION_CERTIFICATE_CONTENT_TYPES[self.certificate_extension]
+
+
+class InstructorEducationUpdateForm(BaseModel):
+    """Optional multipart form accepted by the education update endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    institution_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+    )
+    degree_type: DegreeType | None = None
+    field_of_study: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+    )
+    certificate_image: UploadFile | None = None
+
+    @field_validator("institution_name", "field_of_study")
+    @classmethod
+    def validate_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        value = value.strip()
+        if not value:
+            raise ValueError("Field cannot be empty")
+        return value
+
+    @field_validator("certificate_image")
+    @classmethod
+    def validate_optional_certificate(
+        cls,
+        value: UploadFile | None,
+    ) -> UploadFile | None:
+        if value is None:
+            return None
+        return _validate_certificate_upload(value)
+
+    @model_validator(mode="after")
+    def validate_at_least_one_field(self) -> Self:
+        if (
+            self.institution_name is None
+            and self.degree_type is None
+            and self.field_of_study is None
+            and self.certificate_image is None
+        ):
+            raise ValueError("At least one field must be provided")
+
+        return self
+
+    @property
+    def certificate_extension(self) -> str:
+        """Return the normalized certificate file extension."""
+
+        if self.certificate_image is None:
+            return ""
+
+        return PurePath(
+            self.certificate_image.filename or ""
+        ).suffix.lower()
+
+    @property
+    def certificate_content_type(self) -> str:
+        """Return the certificate content type from its extension."""
+
+        return EDUCATION_CERTIFICATE_CONTENT_TYPES[
+            self.certificate_extension
+        ]
+
+
+class InstructorPaymentInfoRequest(BaseModel):
+    """JSON payment info accepted by the create endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str = Field(min_length=1, max_length=200)
+    account_number: str = Field(
+        min_length=10,
+        max_length=10,
+        pattern=r"^\d{10}$",
+    )
+    bank: str
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Full name cannot be empty")
+        return value
+
+    @field_validator("bank")
+    @classmethod
+    def validate_bank(cls, value: str) -> str:
+        canonical = NIG_BANK_BY_CASEFOLD.get(value.strip().casefold())
+        if canonical is None:
+            raise ValueError("Bank must be a supported Nigerian bank")
+        return canonical
+
+
+class InstructorPaymentInfoUpdateRequest(BaseModel):
+    """Optional JSON payment info accepted by the update endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+    )
+    account_number: str | None = Field(
+        default=None,
+        min_length=10,
+        max_length=10,
+        pattern=r"^\d{10}$",
+    )
+    bank: str | None = None
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        value = value.strip()
+        if not value:
+            raise ValueError("Full name cannot be empty")
+        return value
+
+    @field_validator("bank")
+    @classmethod
+    def validate_bank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        canonical = NIG_BANK_BY_CASEFOLD.get(value.strip().casefold())
+        if canonical is None:
+            raise ValueError("Bank must be a supported Nigerian bank")
+        return canonical
+
+    @model_validator(mode="after")
+    def validate_at_least_one_field(self) -> Self:
+        if (
+            self.full_name is None
+            and self.account_number is None
+            and self.bank is None
+        ):
+            raise ValueError("At least one field must be provided")
+
+        return self
+
+
+class InstructorIdentificationForm(BaseModel):
+    """Multipart form accepted by the identification endpoints."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    identification_type: Literal[
+        "NATIONAL_ID",
+        "DRIVERS_LICENCE",
+        "INTERNATIONAL_PASSPORT",
+    ]
+    id_image: UploadFile
+
+    @field_validator("id_image")
+    @classmethod
+    def validate_id_image(cls, value: UploadFile) -> UploadFile:
+        return _validate_identification_image(value)
+
+    @property
+    def id_image_extension(self) -> str:
+        """Return the normalized identification image extension."""
+
+        return PurePath(self.id_image.filename or "").suffix.lower()
+
+    @property
+    def id_image_content_type(self) -> str:
+        """Return the identification image content type."""
+
+        return IDENTIFICATION_IMAGE_CONTENT_TYPES[
+            self.id_image_extension
+        ]
+
+
+class InstructorInfoResponse(BaseModel):
+    """Full instructor info record returned by the education endpoint."""
+
+    id: UUID
+    instructor_id: UUID
+    verification_status: InstructorVerificationStatus
+    version: int
+    professional_info: dict[str, Any] | None
+    education: dict[str, Any] | None
+    payment_info: dict[str, Any] | None
+    identification: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+
+
 class InstructorSocialLinks(BaseModel):
     """Social links stored in an instructor's JSON profile."""
 
@@ -406,6 +764,29 @@ class InstructorProfileUpdateRequest(BaseModel):
 
         return normalized
 
+    @model_validator(mode="after")
+    def validate_at_least_one_field(self) -> Self:
+        values = (
+            self.first_name,
+            self.middle_name,
+            self.last_name,
+            self.gender,
+            self.country_of_residence,
+            self.state,
+            self.city,
+            self.bio,
+            self.headline,
+            self.expertise,
+            self.years_of_exp,
+            self.current_occupation,
+            self.company,
+            self.social_links,
+        )
+        if all(value is None for value in values):
+            raise ValueError("At least one field must be provided")
+
+        return self
+
 
 class InstructorProfileCreateRequest(BaseModel):
     """JSON profile payload accepted by the instructor profile endpoint."""
@@ -469,7 +850,17 @@ class InstructorProfileCreateRequest(BaseModel):
 
 
 __all__ = [
+    "EDUCATION_CERTIFICATE_CONTENT_TYPES",
+    "EDUCATION_CERTIFICATE_EXTENSIONS",
+    "EDUCATION_CERTIFICATE_MAX_BYTES",
     "Instructor2FAUpdateRequest",
+    "InstructorEducationForm",
+    "InstructorEducationUpdateForm",
+    "InstructorIdentificationForm",
+    "InstructorInfoResponse",
+    "InstructorPaymentInfoRequest",
+    "InstructorPaymentInfoUpdateRequest",
+    "NIG_BANKS",
     "InstructorEmailRequest",
     "InstructorLoginRequest",
     "InstructorLoginResponse",

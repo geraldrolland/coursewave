@@ -13,7 +13,6 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import RedirectResponse
 from minio import Minio
 from pydantic import SecretStr, ValidationError
 from redis.asyncio import Redis
@@ -69,8 +68,6 @@ PASSWORD_RESET_SENT = (
     "If the email is registered, a password reset link has been sent."
 )
 LOGOUT_UNAVAILABLE = "Logout service unavailable"
-GOOGLE_AUTH_FAILED_MSG = "google_authentication_failed"
-GOOGLE_AUTH_SUCCESS_PATH = "/dashboard"
 
 
 def _normalize_email(value: str) -> str:
@@ -219,21 +216,6 @@ async def _delete_uploaded_picture(
             "Failed to delete an orphaned instructor profile picture",
             exc_info=True,
         )
-
-
-def _google_failure_redirect(
-    settings: Settings,
-    state: str,
-) -> RedirectResponse:
-    """Redirect the browser to the state path after a failed Google login."""
-
-    path = f"/{state.strip().lstrip('/')}"
-    base_url = _build_app_url(settings.app_host, path)
-    url = f"{base_url}?msg={GOOGLE_AUTH_FAILED_MSG}"
-    return RedirectResponse(
-        url=url,
-        status_code=status.HTTP_302_FOUND,
-    )
 
 
 def _build_email_notification(
@@ -539,8 +521,6 @@ async def _store_otp_notification(
 __all__ = [
     "AUTH_UNAVAILABLE",
     "EMAIL_VERIFICATION_UNAVAILABLE",
-    "GOOGLE_AUTH_FAILED_MSG",
-    "GOOGLE_AUTH_SUCCESS_PATH",
     "INSTRUCTOR_NOT_FOUND",
     "INVALID_AUTH_SESSION",
     "INVALID_OTP_CODE",
@@ -570,7 +550,6 @@ __all__ = [
     "_get_instructor_by_email",
     "_get_otp_challenge",
     "_get_token_instructor_id",
-    "_google_failure_redirect",
     "_is_otp_expired",
     "_normalize_email",
     "_normalize_token",

@@ -11,9 +11,11 @@ from app.base_utils import utc_now
 
 
 class AuthMethod(str, Enum):
-    """Supported instructor authentication methods."""
+    """Stored instructor authentication methods."""
 
     EMAIL = "email"
+    # Retained so legacy rows with auth_method="google" still load. No
+    # instructor route creates this value.
     GOOGLE = "google"
 
 

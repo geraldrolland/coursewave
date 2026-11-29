@@ -1,74 +1,49 @@
 """Instructor professional information routes."""
 
+import logging
+from copy import deepcopy
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.base_config import Settings
 from app.base_dependencies import get_session
 from app.services.instructor.model import (
-    Gender,
     Instructor,
-    InstructorDetail,
+    InstructorInfo,
+    InstructorVerificationStatus,
     Onboard,
     OnboardingStatus,
-    ProfessionalInfo,
 )
 from app.services.instructor.schema import (
+    InstructorInfoResponse,
     InstructorProfileCreateRequest,
     InstructorProfileUpdateRequest,
-    InstructorSocialLinks,
 )
 from app.services.instructor.utils import (
     INSTRUCTOR_NOT_FOUND,
     _authenticated_instructor_id,
 )
 
-router = APIRouter()
+router = APIRouter(prefix="/instructor/api/v1", tags=["instructors"])
+logger = logging.getLogger("instructor_service.router")
 
 PROFESSIONAL_INFO_ALREADY_EXISTS = "Professional info already exists"
 PROFESSIONAL_INFO_NOT_FOUND = "Professional info not found"
-INSTRUCTOR_DETAIL_NOT_FOUND = "Instructor detail not found"
+PROFESSIONAL_INFO_UNDER_REVIEW = (
+    "Professional info cannot be updated while verification is under review"
+)
+INSTRUCTOR_INFO_NOT_FOUND = "Instructor info not found"
 ONBOARD_NOT_FOUND = "Onboard record not found"
 
-
-async def _get_latest_instructor_detail(
-    session: AsyncSession,
-    instructor_id: UUID,
-) -> InstructorDetail | None:
-    """Return the instructor's highest-version detail record."""
-
-    result = await session.exec(
-        select(InstructorDetail)
-        .where(
-            col(InstructorDetail.instructor_id) == instructor_id
-        )
-        .order_by(
-            col(InstructorDetail.version).desc(),
-            col(InstructorDetail.created_at).desc(),
-        )
-        .limit(1)
-    )
-    return result.first()
-
-
-async def _get_professional_info(
-    session: AsyncSession,
-    instructor_detail_id: UUID,
-) -> ProfessionalInfo | None:
-    """Return the professional info for an instructor detail."""
-
-    result = await session.exec(
-        select(ProfessionalInfo)
-        .where(
-            col(ProfessionalInfo.instructor_detail_id)
-            == instructor_detail_id
-        )
-        .limit(1)
-    )
-
-    return result.first()
+PROFESSIONAL_INFO_STATUS_PRIORITY = (
+    InstructorVerificationStatus.UNDER_REVIEW,
+    InstructorVerificationStatus.PENDING_REVIEW,
+    InstructorVerificationStatus.VERIFIED,
+    InstructorVerificationStatus.REJECTED,
+)
 
 
 async def _load_instructor(
@@ -88,88 +63,164 @@ async def _load_instructor(
     return instructor
 
 
-async def _load_detail(
+async def _get_latest_instructor_info(
+    session: AsyncSession,
+    instructor_id: UUID,
+) -> InstructorInfo | None:
+    """Return the instructor's highest-version info record."""
+
+    result = await session.exec(
+        select(InstructorInfo)
+        .where(
+            col(InstructorInfo.instructor_id) == instructor_id
+        )
+        .order_by(
+            col(InstructorInfo.version).desc(),
+            col(InstructorInfo.created_at).desc(),
+        )
+        .limit(1)
+    )
+    return result.first()
+
+
+async def _load_info(
     session: AsyncSession,
     instructor: Instructor,
-) -> InstructorDetail:
-    """Load the instructor's latest detail record."""
+) -> InstructorInfo:
+    """Load the instructor's latest info record."""
 
-    detail = await _get_latest_instructor_detail(
+    info = await _get_latest_instructor_info(
         session,
         instructor.instructor_id,
     )
-    if detail is None:
+    if info is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=INSTRUCTOR_DETAIL_NOT_FOUND,
+            detail=INSTRUCTOR_INFO_NOT_FOUND,
         )
 
-    return detail
+    return info
 
 
-async def _load_professional_info(
+async def _get_latest_info_by_status(
     session: AsyncSession,
-    detail: InstructorDetail,
-) -> ProfessionalInfo:
-    """Load the professional info for an instructor detail."""
+    instructor_id: UUID,
+    verification_status: InstructorVerificationStatus,
+    *,
+    require_professional_info: bool = False,
+) -> InstructorInfo | None:
+    """Return the latest instructor info with the requested status."""
 
-    professional_info = await _get_professional_info(
-        session,
-        detail.id,
+    statement = select(InstructorInfo).where(
+        col(InstructorInfo.instructor_id) == instructor_id,
+        col(InstructorInfo.verification_status) == verification_status,
     )
-    if professional_info is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=PROFESSIONAL_INFO_NOT_FOUND,
+    if require_professional_info:
+        statement = statement.where(
+            col(InstructorInfo.professional_info).is_not(None)
         )
 
-    return professional_info
+    result = await session.exec(
+        statement
+        .order_by(
+            col(InstructorInfo.version).desc(),
+            col(InstructorInfo.created_at).desc(),
+        )
+        .limit(1)
+    )
+    return result.first()
 
 
-def _to_response(
-    professional_info: ProfessionalInfo,
-) -> InstructorProfileCreateRequest:
-    """Convert a ProfessionalInfo row to the profile response model."""
+async def _select_info_with_professional_info(
+    session: AsyncSession,
+    instructor_id: UUID,
+) -> InstructorInfo | None:
+    """Return the highest-priority info with professional info set."""
 
-    return InstructorProfileCreateRequest(
-        first_name=professional_info.first_name,
-        middle_name=professional_info.middle_name,
-        last_name=professional_info.last_name,
-        gender=professional_info.gender.value,
-        country_of_residence=professional_info.country_of_residence,
-        state=professional_info.state,
-        city=professional_info.city,
-        bio=professional_info.bio,
-        headline=professional_info.headline,
-        expertise=professional_info.expertise,
-        years_of_exp=professional_info.years_of_exp,
-        current_occupation=professional_info.current_occupation,
-        company=professional_info.company,
-        social_links=[
-            InstructorSocialLinks.model_validate(link)
-            for link in professional_info.social_links
-        ],
+    for verification_status in PROFESSIONAL_INFO_STATUS_PRIORITY:
+        info = await _get_latest_info_by_status(
+            session,
+            instructor_id,
+            verification_status,
+            require_professional_info=True,
+        )
+        if info is not None:
+            return info
+
+    return None
+
+
+def _copy_info(
+    source: InstructorInfo,
+    version: int,
+) -> InstructorInfo:
+    """Build a new pending-review info record from an existing one."""
+
+    return InstructorInfo(
+        instructor_id=source.instructor_id,
+        verification_status=InstructorVerificationStatus.PENDING_REVIEW,
+        version=version,
+        professional_info=deepcopy(source.professional_info),
+        education=deepcopy(source.education),
+        payment_info=deepcopy(source.payment_info),
+        identification=deepcopy(source.identification),
+    )
+
+
+def _apply_updates(
+    info: InstructorInfo,
+    payload: InstructorProfileUpdateRequest,
+) -> None:
+    """Merge supplied JSON profile fields into the info record."""
+
+    professional_info = dict(info.professional_info or {})
+    professional_info.update(
+        payload.model_dump(
+            mode="json",
+            exclude_none=True,
+            exclude_unset=True,
+        )
+    )
+    info.professional_info = professional_info
+
+
+def _to_info_response(
+    info: InstructorInfo,
+) -> InstructorInfoResponse:
+    """Convert an instructor info row to its full response model."""
+
+    return InstructorInfoResponse(
+        id=info.id,
+        instructor_id=info.instructor_id,
+        verification_status=info.verification_status,
+        version=info.version,
+        professional_info=info.professional_info,
+        education=info.education,
+        payment_info=info.payment_info,
+        identification=info.identification,
+        created_at=info.created_at,
+        updated_at=info.updated_at,
     )
 
 
 @router.post(
     "/professional_info",
-    response_model=InstructorProfileCreateRequest,
-    response_model_exclude_none=True,
-    status_code=status.HTTP_200_OK,
+    response_model=InstructorInfoResponse,
+    status_code=status.HTTP_201_CREATED,
 )
 async def create_professional_info(
     payload: InstructorProfileCreateRequest,
     request: Request,
     session: AsyncSession = Depends(get_session),
-) -> InstructorProfileCreateRequest:
-    """Create professional info for the instructor's latest detail."""
+) -> InstructorInfoResponse:
+    """Store professional info on the instructor's latest info record."""
+
+    settings: Settings = request.app.state.settings
 
     instructor = await _load_instructor(session, request)
-    detail = await _load_detail(session, instructor)
+    info = await _load_info(session, instructor)
 
-    existing = await _get_professional_info(session, detail.id)
-    if existing is not None:
+    if info.professional_info is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=PROFESSIONAL_INFO_ALREADY_EXISTS,
@@ -187,91 +238,116 @@ async def create_professional_info(
             detail=ONBOARD_NOT_FOUND,
         )
 
+    info.professional_info = payload.model_dump(
+        mode="json",
+        exclude_none=True,
+    )
+
     onboard.onboarding_step += 1
-    if onboard.onboarding_step == 6:
+    if onboard.onboarding_step >= settings.onboarding_max_steps:
         onboard.onboarding_status = OnboardingStatus.COMPLETED
         onboard.is_onboarded = True
     elif onboard.onboarding_status is OnboardingStatus.NOT_STARTED:
         onboard.onboarding_status = OnboardingStatus.IN_PROGRESS
 
-    professional_info = ProfessionalInfo(
-        instructor_id=instructor.instructor_id,
-        instructor_detail_id=detail.id,
-        first_name=payload.first_name,
-        middle_name=payload.middle_name,
-        last_name=payload.last_name,
-        gender=Gender(payload.gender),
-        country_of_residence=payload.country_of_residence,
-        state=payload.state,
-        city=payload.city,
-        bio=payload.bio,
-        headline=payload.headline,
-        expertise=payload.expertise,
-        years_of_exp=payload.years_of_exp,
-        current_occupation=payload.current_occupation,
-        company=payload.company,
-        social_links=[
-            link.model_dump(mode="json", exclude_none=True)
-            for link in payload.social_links
-        ],
-    )
-
-    session.add(professional_info)
     try:
         await session.commit()
     except Exception:
         await session.rollback()
         raise
 
-    return payload
+    return _to_info_response(info)
 
 
 @router.get(
     "/professional_info",
-    response_model=InstructorProfileCreateRequest,
-    response_model_exclude_none=True,
+    response_model=InstructorInfoResponse,
     status_code=status.HTTP_200_OK,
 )
 async def get_professional_info(
     request: Request,
     session: AsyncSession = Depends(get_session),
-) -> InstructorProfileCreateRequest:
-    """Return professional info for the instructor's latest detail."""
+) -> InstructorInfoResponse:
+    """Return the highest-priority info with professional info set."""
 
     instructor = await _load_instructor(session, request)
-    detail = await _load_detail(session, instructor)
-    professional_info = await _load_professional_info(session, detail)
-    return _to_response(professional_info)
+    info = await _select_info_with_professional_info(
+        session,
+        instructor.instructor_id,
+    )
+    if info is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=PROFESSIONAL_INFO_NOT_FOUND,
+        )
+
+    return _to_info_response(info)
 
 
 @router.patch(
     "/professional_info",
-    response_model=InstructorProfileCreateRequest,
-    response_model_exclude_none=True,
+    response_model=InstructorInfoResponse,
     status_code=status.HTTP_200_OK,
 )
 async def update_professional_info(
     payload: InstructorProfileUpdateRequest,
     request: Request,
     session: AsyncSession = Depends(get_session),
-) -> InstructorProfileCreateRequest:
-    """Update professional info for the instructor's latest detail."""
+) -> InstructorInfoResponse:
+    """Update professional info or create a new info version."""
 
     instructor = await _load_instructor(session, request)
-    detail = await _load_detail(session, instructor)
-    professional_info = await _load_professional_info(session, detail)
-
-    updates = payload.model_dump(
-        mode="json",
-        exclude_none=True,
-        exclude_unset=True,
+    latest = await _get_latest_instructor_info(
+        session,
+        instructor.instructor_id,
     )
-    gender = updates.pop("gender", None)
-    if gender is not None:
-        professional_info.gender = Gender(gender)
+    if latest is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=INSTRUCTOR_INFO_NOT_FOUND,
+        )
 
-    for field_name, value in updates.items():
-        setattr(professional_info, field_name, value)
+    if (
+        latest.verification_status
+        is InstructorVerificationStatus.UNDER_REVIEW
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=PROFESSIONAL_INFO_UNDER_REVIEW,
+        )
+
+    if (
+        latest.verification_status
+        is InstructorVerificationStatus.PENDING_REVIEW
+    ):
+        if latest.professional_info is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=PROFESSIONAL_INFO_NOT_FOUND,
+            )
+        info = latest
+    else:
+        source = await _get_latest_info_by_status(
+            session,
+            instructor.instructor_id,
+            InstructorVerificationStatus.VERIFIED,
+        )
+        if source is None:
+            source = await _get_latest_info_by_status(
+                session,
+                instructor.instructor_id,
+                InstructorVerificationStatus.REJECTED,
+            )
+        if source is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=INSTRUCTOR_INFO_NOT_FOUND,
+            )
+
+        info = _copy_info(source, latest.version + 1)
+        session.add(info)
+
+    _apply_updates(info, payload)
 
     try:
         await session.commit()
@@ -279,13 +355,14 @@ async def update_professional_info(
         await session.rollback()
         raise
 
-    return _to_response(professional_info)
+    return _to_info_response(info)
 
 
 __all__ = [
-    "INSTRUCTOR_DETAIL_NOT_FOUND",
+    "INSTRUCTOR_INFO_NOT_FOUND",
     "ONBOARD_NOT_FOUND",
     "PROFESSIONAL_INFO_ALREADY_EXISTS",
     "PROFESSIONAL_INFO_NOT_FOUND",
+    "PROFESSIONAL_INFO_UNDER_REVIEW",
     "router",
 ]

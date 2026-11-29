@@ -10,7 +10,6 @@ from fastapi import (
     Depends,
     Form,
     HTTPException,
-    Query,
     Request,
     Response,
     status,
@@ -33,19 +32,12 @@ from app.security import (
     hash,
     verify_hash,
 )
-from app.services.instructor.google import (
-    exchange_code_for_access_token,
-    fetch_google_user_info,
-)
 from app.services.instructor.model import (
     AuthMethod,
     Instructor,
-    InstructorDetail,
+    InstructorInfo,
     InstructorVerificationStatus,
     Onboard,
-)
-from app.services.instructor.router.professional_info import (
-    router as professional_info_router,
 )
 from app.services.instructor.schema import (
     Instructor2FAUpdateRequest,
@@ -69,7 +61,6 @@ from app.services.instructor.schema import (
 from app.services.instructor.utils import (
     AUTH_UNAVAILABLE,
     EMAIL_VERIFICATION_UNAVAILABLE,
-    GOOGLE_AUTH_SUCCESS_PATH,
     INSTRUCTOR_NOT_FOUND,
     INVALID_AUTH_SESSION,
     INVALID_OTP_CODE,
@@ -84,7 +75,6 @@ from app.services.instructor.utils import (
     PASSWORD_RESET_UNAVAILABLE,
     VERIFICATION_TOKEN_TTL_SECONDS,
     _authenticated_instructor_id,
-    _build_app_url,
     _build_email_notification,
     _create_login_tokens,
     _delete_token,
@@ -93,7 +83,6 @@ from app.services.instructor.utils import (
     _get_instructor_by_email,
     _get_otp_challenge,
     _get_token_instructor_id,
-    _google_failure_redirect,
     _is_otp_expired,
     _read_profile_picture,
     _store_otp_challenge,
@@ -126,13 +115,12 @@ PROFILE_PICTURE_NOT_SET = "Profile picture is not set"
 COVER_IMAGE_UNAVAILABLE = "Cover image service unavailable"
 COVER_IMAGE_DELETED = "Cover image deleted successfully"
 COVER_IMAGE_NOT_SET = "Cover image is not set"
-INSTRUCTOR_DETAIL_NOT_FOUND = "Instructor detail not found"
+INSTRUCTOR_INFO_NOT_FOUND = "Instructor info not found"
 TWO_FA_ALREADY_ENABLED = "2FA already enabled"
 TWO_FA_ALREADY_DISABLED = "2FA already disabled"
 TWO_FA_ENABLED = "2FA enabled successfully"
 TWO_FA_DISABLED = "2FA disabled successfully"
 
-router.include_router(professional_info_router)
 
 
 @router.get(
@@ -155,15 +143,15 @@ async def get_instructor_overview(
         )
 
     result = await session.exec(
-        select(InstructorDetail)
-        .where(col(InstructorDetail.instructor_id) == instructor_id)
-        .order_by(col(InstructorDetail.version).desc())
+        select(InstructorInfo)
+        .where(col(InstructorInfo.instructor_id) == instructor_id)
+        .order_by(col(InstructorInfo.version).desc())
     )
     details = list(result.all())
     if not details:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=INSTRUCTOR_DETAIL_NOT_FOUND,
+            detail=INSTRUCTOR_INFO_NOT_FOUND,
         )
 
     priority = (
@@ -184,7 +172,7 @@ async def get_instructor_overview(
     if selected_detail is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=INSTRUCTOR_DETAIL_NOT_FOUND,
+            detail=INSTRUCTOR_INFO_NOT_FOUND,
         )
 
     return InstructorOverviewResponse(
@@ -277,7 +265,7 @@ async def register_instructor(
                 Onboard(instructor_id=instructor.instructor_id)
             )
             session.add(
-                InstructorDetail(
+                InstructorInfo(
                     instructor_id=instructor.instructor_id
                 )
             )
@@ -557,84 +545,6 @@ async def resend_otp(
         _generate_otp_code(),
     )
     return InstructorMessageResponse(message=OTP_RESENT)
-
-
-@router.get(
-    "/google",
-    response_model=None,
-    status_code=status.HTTP_302_FOUND,
-)
-async def google_auth(
-    request: Request,
-    code: str | None = Query(default=None),
-    state: str = Query(..., min_length=1),
-    session: AsyncSession = Depends(get_session),
-) -> RedirectResponse:
-    """Authenticate an instructor using a Google OAuth authorization code."""
-
-    settings: Settings = request.app.state.settings
-    redis: Redis = request.app.state.redis
-
-    if not code or not code.strip():
-        return _google_failure_redirect(settings, state)
-
-    try:
-        access_token = await exchange_code_for_access_token(
-            code.strip(),
-            settings,
-        )
-        user_info = await fetch_google_user_info(access_token)
-        email = str(user_info.email)
-        instructor = await _get_instructor_by_email(session, email)
-
-        if instructor is None:
-            instructor = Instructor(
-                email=email,
-                is_email_verified=True,
-                auth_method=AuthMethod.GOOGLE,
-            )
-            session.add(instructor)
-            await session.commit()
-        elif not instructor.is_email_verified:
-            instructor.is_email_verified = True
-            await session.commit()
-
-        if instructor.is_2fa_enabled:
-            redirect_url = await _store_otp_notification(
-                session,
-                redis,
-                instructor,
-                settings,
-            )
-            return RedirectResponse(
-                url=redirect_url,
-                status_code=status.HTTP_302_FOUND,
-            )
-
-        _, refresh_token = await _create_login_tokens(
-            redis,
-            instructor,
-            settings,
-        )
-    except Exception:
-        logger.exception("Google authentication failed")
-        try:
-            await session.rollback()
-        except Exception:
-            logger.exception(
-                "Failed to roll back the Google authentication session"
-            )
-        return _google_failure_redirect(settings, state)
-
-    response = RedirectResponse(
-        url=_build_app_url(settings.app_host, GOOGLE_AUTH_SUCCESS_PATH),
-        status_code=status.HTTP_302_FOUND,
-    )
-    response.headers.append(
-        "set-cookie",
-        build_refresh_cookie(refresh_token, settings),
-    )
-    return response
 
 
 @router.get(

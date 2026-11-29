@@ -20,14 +20,16 @@ from app.middleware.refresh_token import RefreshTokenMiddleware
 from app.middleware.request_logger import RequestLoggerMiddleware
 from app.redis_config import create_redis_client
 from app.services.instructor.model import (  # noqa: F401
-    Education,
     Instructor,
-    InstructorDetail,
+    InstructorInfo,
     Onboard,
     PaymentInfo,
-    ProfessionalInfo,
 )
-from app.services.instructor.router.instructor import (
+from app.services.instructor.router import (
+    education_router,
+    identification_router,
+    payment_info_router,
+    professional_info_router,
     router as instructor_router,
 )
 from app.services.notification.model import Notification  # noqa: F401
@@ -90,6 +92,10 @@ def create_app(
 
     app.include_router(student_router)
     app.include_router(instructor_router)
+    app.include_router(education_router)
+    app.include_router(identification_router)
+    app.include_router(payment_info_router)
+    app.include_router(professional_info_router)
     app.include_router(notification_router)
 
     # add_middleware is LIFO: the last added middleware runs first.

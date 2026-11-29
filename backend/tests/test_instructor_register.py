@@ -15,7 +15,7 @@ from app.security import verify_hash
 from app.services.instructor.model import (
     AuthMethod,
     Instructor,
-    InstructorDetail,
+    InstructorInfo,
     InstructorVerificationStatus,
     Onboard,
     OnboardingStatus,
@@ -151,7 +151,7 @@ def test_registration_creates_instructor_notification_and_outbox() -> None:
 
     instructor = find_added(session, Instructor)
     onboard = find_added(session, Onboard)
-    instructor_detail = find_added(session, InstructorDetail)
+    instructor_info = find_added(session, InstructorInfo)
     notification = find_added(session, Notification)
     outbox = find_added(session, Outbox)
 
@@ -172,12 +172,12 @@ def test_registration_creates_instructor_notification_and_outbox() -> None:
     assert onboard.onboarding_started_at is None
     assert onboard.onboarding_completed_at is None
 
-    assert instructor_detail.instructor_id == instructor.instructor_id
+    assert instructor_info.instructor_id == instructor.instructor_id
     assert (
-        instructor_detail.verification_status
+        instructor_info.verification_status
         is InstructorVerificationStatus.PENDING_REVIEW
     )
-    assert instructor_detail.version == 1
+    assert instructor_info.version == 1
 
     assert session.flushed is True
     assert session.committed is True

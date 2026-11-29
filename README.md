@@ -16,8 +16,8 @@ Server-Sent Events delivery.
 | `postgres` | PostgreSQL 17 with `coursewave_db` | `5432` |
 | `redis` | Sessions, cache, rate limits, verification tokens, notification locks | `6379` |
 | `rabbitmq` | Task broker with quorum queues and a dead-letter queue | `5672`, `15672` |
-| `minio` | Profile-picture object storage and console | `9000`, `9001` |
-| `minio-init` | Creates the public-read `profilepics` bucket, then exits | - |
+| `minio` | Profile-picture, cover-image, and certificate storage plus console | `9000`, `9001` |
+| `minio-init` | Creates the public-read `profilepics`, `coverimages`, and `certificate` buckets, then exits | - |
 
 ## Quick Start
 
@@ -32,8 +32,9 @@ at `http://localhost:3000/docs` and requires a Bearer access token.
 ## Backend
 
 See [`backend/README.md`](backend/README.md) for configuration, middleware
-behavior, student and instructor registration, login, Google authentication,
-current-session lookup, logout, profile lookup and updates, MinIO-backed profile
+behavior, student registration and login, student Google authentication,
+instructor registration and login, current-session lookup, logout, profile
+lookup and updates, MinIO-backed profile
 pictures, email verification, password reset, the authentication and
 refresh-token contracts, the notification task flow and queue topology, email
 template rendering, notification providers, authenticated SSE push

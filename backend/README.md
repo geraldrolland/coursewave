@@ -15,7 +15,8 @@ directly.
 - FastAPI-standard error responses: `{"detail": "..."}`.
 - Validated student registration with Argon2 password hashing.
 - Redis-backed email verification tokens with a 120-second TTL.
-- `EMAIL` and `GOOGLE` authentication methods with nullable password hashes.
+- Student `EMAIL` and `GOOGLE` authentication methods with nullable password
+  hashes.
 - Asynchronous notification processing through Celery, RabbitMQ quorum queues,
   and Redis locks.
 - A DLQ consumer that retries failed notifications through a TTL queue and
@@ -28,12 +29,11 @@ directly.
 - PostgreSQL access through an async request-scoped SQLModel session.
 - MinIO-backed profile-picture storage with multipart profile updates and
   public-read picture URLs.
-- Instructor account, detail, professional-info, education, and
-  payment-information models with email verification, optional 2FA, email/Google
-  auth, JSON expertise/social links, and verification/degree/gender enums, plus
-  registration, login, OTP verification and
-  resend, email verification, password reset, Google login, current-session, and
-  logout routes.
+- Instructor account, info, professional-info, and payment-information models
+  with email verification, optional 2FA, email auth, JSON expertise, social
+  links, and education snapshots, and verification/gender enums, plus
+  registration, login, OTP verification and resend, email verification,
+  password reset, current-session, and logout routes.
 - Non-null `role` fields on student and instructor accounts and a shared Redis
   session contract of `{"id": "...", "email": "...", "role": "..."}`.
 - An instructor verification model with JSON identity/academic payloads and a
@@ -68,18 +68,17 @@ backend/
 │   └── services/
 │       ├── instructor/
 │       │   ├── model/
-│       │   │   ├── education.py
 │       │   │   ├── instructor.py
-│       │   │   ├── instructor_detail.py
+│       │   │   ├── instructor_info.py
 │       │   │   ├── onboard.py
-│       │   │   ├── payment_info.py
-│       │   │   └── professional_info.py
+│       │   │   └── payment_info.py
 │       │   ├── router/
 │       │   │   ├── __init__.py
-│       │   │   └── instructor.py
+│       │   │   ├── education.py
+│       │   │   ├── instructor.py
+│       │   │   └── professional_info.py
 │       │   ├── schema/
 │       │   │   └── __init__.py
-│       │   ├── google.py
 │       │   └── utils/
 │       │       └── __init__.py
 │       ├── notification/
@@ -185,6 +184,7 @@ Copy-Item .env.example .env
 | `REDIS_PASSWORD` | Redis password; empty disables authentication | empty |
 | `REDIS_DB` | Redis database number | `0` |
 | `AUTO_CREATE_TABLES` | Create missing SQLModel tables at startup | `false` |
+| `ONBOARDING_MAX_STEPS` | Onboarding step count that marks completion | `4` |
 | `DATABASE_URL` | Optional SQLAlchemy database URL override | `postgresql+asyncpg://postgres:user123@localhost:5432/coursewave_db` |
 | `RABBITMQ_URL` | Broker URL used by the Celery worker | `amqp://guest:guest@localhost:5672/` |
 | `MINIO_ENDPOINT` | MinIO API address used by the backend | `localhost:9000` |
@@ -193,6 +193,8 @@ Copy-Item .env.example .env
 | `MINIO_SECRET_KEY` | MinIO secret key | `coursewave-secret` |
 | `MINIO_BUCKET` | Bucket for uploaded profile pictures | `profilepics` |
 | `MINIO_COVER_BUCKET` | Bucket for uploaded instructor cover images | `coverimages` |
+| `MINIO_CERTIFICATE_BUCKET` | Bucket for uploaded education certificates | `certificate` |
+| `MINIO_IDENTIFICATION_BUCKET` | Bucket for uploaded identification images | `identification` |
 | `MINIO_SECURE` | Use HTTPS when connecting to MinIO | `false` |
 | `SENDGRID_API_KEY` | SendGrid API key used by the email provider | `SENDGRID_API_KEY_PLACEHOLDER` |
 | `SENDGRID_FROM_EMAIL` | Verified sender address used by the email provider | `no-reply@coursewave.example` |
@@ -241,10 +243,12 @@ Compose starts nine services:
 - `redis` - sessions, cache, rate-limit counters, verification tokens, and
   notification locks
 - `rabbitmq` - broker with the management UI on `http://localhost:15672`
-- `minio` - profile-picture and cover-image object storage with the API on
+- `minio` - profile-picture, cover-image, education-certificate, and
+  identification-image object storage with the API on
   `http://localhost:9000` and console on `http://localhost:9001`
-- `minio-init` - one-shot setup that creates the `profilepics` and `coverimages`
-  buckets and marks them publicly readable, then exits
+- `minio-init` - one-shot setup that creates the `profilepics`, `coverimages`,
+  `certificate`, and `identification` buckets and marks them publicly readable,
+  then exits
 
 The backend waits for `minio-init` to complete successfully before starting.
 Compose uses `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` for the MinIO root
@@ -698,50 +702,39 @@ stored URL remains usable. Uploads without a new picture leave
 
 ## Instructor Models
 
-The instructor service defines six SQLModel tables and public registration,
-login, OTP, Google, email-verification, password-reset, session, and logout
-routes.
+The instructor service defines four SQLModel tables and public registration,
+login, OTP, email-verification, password-reset, session, and logout routes.
 
 - `instructor`: UUID `instructor_id`, required unique `email`, a non-null
   `role` defaulting to `instructor`, email-verification and 2FA flags defaulting
   to `false`, nullable `password_hash`, nullable `profile_pic_url`, nullable
-  `cover_image_url`, and `auth_method` defaulting to `email` with `google` as
-  the other supported value.
-- `instructor_detail`: UUID `id`, indexed non-unique foreign key `instructor_id`,
+  `cover_image_url`, and `auth_method` defaulting to `email`. The legacy
+  `google` enum value remains readable, but no Google login route creates it.
+- `instructor_info`: UUID `id`, indexed non-unique foreign key `instructor_id`,
   `verification_status` defaulting to `pending_review`, `version` defaulting to
-  `1`, and timestamps. The status enum supports `pending_review`, `under_review`,
-  `rejected`, and `verified`.
-- `professional_info`: UUID `id`, indexed foreign key `instructor_id`, unique
-  foreign key `instructor_detail_id`, the individual profile fields (names,
-  gender, location, bio, headline, expertise, years of experience, occupation,
-  company, and social links), and timestamps.
+  `1`, nullable JSON snapshots `professional_info`, `education`,
+  `payment_info`, and `identification`, and timestamps. The status enum
+  (`instructor_info_verification_status`) supports `pending_review`,
+  `under_review`, `rejected`, and `verified`.
 - `onboard`: UUID `id`, unique indexed foreign key `instructor_id`,
   `is_onboarded` defaulting to `false`, `onboarding_status` defaulting to
   `not_started`, `onboarding_step` defaulting to `0`, and nullable
   `onboarding_started_at`/`onboarding_completed_at` timestamps. The status enum
   supports `not_started`, `in_progress`, and `completed`.
-- `education`: UUID `id`, indexed foreign key `instructor_id`, unique foreign key
-  `instructor_detail_id`, required `institution_name`, `degree_type`, and
-  `field_of_study`, optional `major`,
-  `minor`, `start_date`, `end_date`, `grade`, and `description`, and
-  `is_currently_studying` defaulting to `false`. The `degree_type` enum supports
-  `high_school`, `diploma`, `associate`, `bachelors`, `postgraduate_diploma`,
-  `masters`, `doctorate`, `professional_certification`, and `other`.
 - `payment_info`: UUID `payment_info_id`, unique foreign key `instructor_id`,
   required `full_name`, `account_number`, and `bank`, and `version_num`
   defaulting to `1`.
 
-The `instructor_detail`, `professional_info`, `education`, and `payment_info`
-tables include the standard `created_at` and `updated_at` timestamps. The
-`onboard` table stores onboarding progress separately. Education
-dates use SQL `Date`. Model-level validation is intentionally omitted; callers
+The `instructor_info` and `payment_info` tables include the standard
+`created_at` and `updated_at` timestamps. The `onboard` table stores onboarding
+progress separately. Model-level validation is intentionally omitted; callers
 are expected to validate input separately.
 
 ## Instructor Overview and 2FA
 
 `GET /instructor/api/v1/` requires a Bearer access token and returns the
 instructor's identity plus the verification status from the highest-priority
-`InstructorDetail`:
+`InstructorInfo`:
 
 1. `under_review`
 2. `pending_review`
@@ -763,7 +756,7 @@ version is selected. Response:
 ```
 
 If the instructor has no detail records, the endpoint returns
-`404 {"detail": "Instructor detail not found"}`.
+`404 {"detail": "Instructor info not found"}`.
 
 `PATCH /instructor/api/v1/2fa` accepts:
 
@@ -780,12 +773,14 @@ Otherwise it updates the instructor and returns `2FA enabled successfully` or
 
 ## Instructor Professional Info
 
+### Create
+
 `POST /instructor/api/v1/professional_info` requires a Bearer access token and
-accepts a JSON body. It creates a row in the `professional_info` table for the
-instructor's most recent `InstructorDetail`. An existing professional-info row
-returns `403 {"detail": "Professional info already exists"}`. If the instructor
-has no detail record, it returns
-`404 {"detail": "Instructor detail not found"}`.
+accepts a JSON body. It stores the validated payload in
+`InstructorInfo.professional_info` for the instructor's most recent
+`InstructorInfo`. If that field is already set, it returns
+`403 {"detail": "Professional info already exists"}`. If the instructor has no
+info record, it returns `404 {"detail": "Instructor info not found"}`.
 
 Request body:
 
@@ -824,28 +819,51 @@ Rules:
 During creation, the instructor’s `Onboard` row is selected `FOR UPDATE`.
 Its `onboarding_step` is incremented by one:
 
-- If the new step equals `6`, `onboarding_status` becomes `completed` and
-  `is_onboarded` becomes `true`.
+- If the new step reaches `ONBOARDING_MAX_STEPS` (default `4`),
+  `onboarding_status` becomes `completed` and `is_onboarded` becomes `true`.
 - Otherwise, `not_started` becomes `in_progress`; `in_progress` and `completed`
   remain unchanged.
 
-The onboard update and the `professional_info` insert commit atomically. If no
-onboard row exists, the endpoint returns
+The onboard update and the `InstructorInfo.professional_info` update commit
+atomically. If no onboard row exists, the endpoint returns
 `404 {"detail": "Onboard record not found"}`.
 
-On success the validated payload is stored as individual columns in
-`professional_info` and returned directly with `200`.
+On success the full `InstructorInfo` is returned with `201`.
+
+### Get
+
+`GET /instructor/api/v1/professional_info` requires a Bearer access token. It
+considers only `InstructorInfo` rows whose `professional_info` field is set,
+then returns the highest-priority record:
+
+1. `under_review`
+2. `pending_review`
+3. `verified`
+4. `rejected`
+
+Within each status, the highest `version` wins (`created_at` descending as the
+tie-breaker). When no info row has professional info, it returns
+`404 {"detail": "Professional info not found"}`.
+
+### Update
 
 `PATCH /instructor/api/v1/professional_info` accepts the same fields, but every
-field is optional and defaults to `null`. Only supplied non-null fields are
-updated; omitted fields are preserved. The endpoint requires an existing
-professional-info row and returns
-`404 {"detail": "Professional info not found"}` otherwise. The response is the
-full updated professional info.
+field is optional. An empty payload returns `422`. Behavior depends on the
+latest `InstructorInfo` verification status:
 
-`GET /instructor/api/v1/professional_info` returns the professional info for the
-instructor's latest detail record. Missing detail records and professional-info
-rows return `404` with their respective messages.
+- `under_review` returns
+  `403 {"detail": "Professional info cannot be updated while verification is under review"}`
+  without writing anything.
+- `pending_review` merges supplied non-null fields into its professional-info
+  JSON. If professional info is null, it returns
+  `404 {"detail": "Professional info not found"}`.
+- `verified` and `rejected` create a new `InstructorInfo` with
+  `version = latest version + 1` and `pending_review` status, deep-copy
+  `professional_info`, `education`, `payment_info`, and `identification` from
+  the latest `verified` info (fallback latest `rejected`), then apply the
+  updates. The old info row is left unchanged.
+
+PATCH returns `200` with the full `InstructorInfo`. Onboarding is not modified.
 
 ## Instructor Profile Picture
 
@@ -932,6 +950,210 @@ If no cover image is set, it returns `200` with
 `{"message": "Cover image is not set"}`. MinIO failures return `503` without
 clearing the URL.
 
+## Instructor Education
+
+### Create
+
+`POST /instructor/api/v1/education` requires a Bearer access token and accepts a
+multipart form with `institution_name`, `degree_type`, `field_of_study`, and a
+single `certificate_image` upload. Extra form fields are rejected with `422`.
+
+All certificate validation happens in `InstructorEducationForm`: the image must
+be a non-empty `.jpg`, `.jpeg`, or `.png` file smaller than 5 MB. The endpoint
+resolves the instructor's latest `InstructorInfo` and returns
+`403 {"detail": "Education already exists"}` when its `education` JSON field is
+already set. Otherwise it uploads the certificate to
+`MINIO_CERTIFICATE_BUCKET` (`certificate` by default) under a bare UUID object
+key, builds
+`{"institution_name", "degree_type", "field_of_study", "certificate_url"}`, and
+stores it in `InstructorInfo.education`. No separate `education` row is created.
+
+It then locks the instructor's `onboard` row with `SELECT FOR UPDATE` and
+increments `onboarding_step`. A new step that reaches
+`ONBOARDING_MAX_STEPS` (default `4`) marks onboarding `completed` with
+`is_onboarded=true`; otherwise a `not_started` record moves to `in_progress`.
+
+Success returns `201` with the full instructor info record:
+
+```json
+{
+  "id": "6f0d...",
+  "instructor_id": "0c4a...",
+  "verification_status": "pending_review",
+  "version": 1,
+  "professional_info": null,
+  "education": {
+    "institution_name": "University of London",
+    "degree_type": "bachelors",
+    "field_of_study": "Computer Science",
+    "certificate_url": "http://localhost:9000/certificate/6f0d...d4"
+  },
+  "payment_info": null,
+  "identification": null,
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+Missing instructors, info records, or onboard records return `404`. Upload
+failures return `503 {"detail": "Education certificate service unavailable"}`.
+Failed commits roll back and delete the newly uploaded certificate object.
+
+### Get
+
+`GET /instructor/api/v1/education` requires a Bearer access token. It considers
+only `InstructorInfo` rows whose `education` field is set, then returns the
+highest-priority record:
+
+1. `under_review`
+2. `pending_review`
+3. `verified`
+4. `rejected`
+
+Within each status, the highest `version` wins (`created_at` descending as the
+tie-breaker). The full `InstructorInfo` is returned. When no info row has
+education, it returns `404 {"detail": "Education not found"}`.
+
+### Update
+
+`PATCH /instructor/api/v1/education` requires a Bearer access token and accepts
+a multipart form with optional `institution_name`, `degree_type`,
+`field_of_study`, and `certificate_image`. Supplying none of them returns `422`.
+Certificate validation matches the create endpoint.
+
+The endpoint loads the latest `InstructorInfo` by version:
+
+- `under_review` returns
+  `403 {"detail": "Education cannot be updated while verification is under review"}`.
+- `pending_review` updates its education JSON in place. If education is null,
+  it returns `404 {"detail": "Education not found"}`.
+- `verified` or `rejected` creates a new `InstructorInfo`
+  (`pending_review`, version + 1) copied from the latest `verified` info, or the
+  latest `rejected` info when no verified record exists. `professional_info`,
+  `education`, `payment_info`, and `identification` are deep-copied before the
+  updates are applied.
+- A replacement certificate is stored under a new UUID object key/URL; the
+  previous MinIO object is kept.
+- Onboarding is not modified.
+
+PATCH returns `200` with the full `InstructorInfo`. Upload failures return `503`;
+failed commits roll back and delete only the newly uploaded object.
+
+## Instructor Identification
+
+### Create
+
+`POST /instructor/api/v1/identification` requires a Bearer access token and
+accepts a multipart form with:
+
+- `identification_type`: exactly `NATIONAL_ID`, `DRIVERS_LICENCE`, or
+  `INTERNATIONAL_PASSPORT`.
+- `id_image`: a single non-empty `.jpg`, `.jpeg`, or `.png` file of at most
+  5 MB.
+
+Extra form fields are rejected with `422`. The endpoint resolves the latest
+`InstructorInfo` and returns `403 {"detail": "Identification already exists"}`
+when its `identification` JSON field is set. Otherwise it uploads the image to
+`MINIO_IDENTIFICATION_BUCKET` (`identification` by default) under a bare UUID
+object key and stores:
+
+```json
+{
+  "identification_type": "NATIONAL_ID",
+  "id_image_url": "http://localhost:9000/identification/6f0d...d4"
+}
+```
+
+It locks `Onboard` with `SELECT FOR UPDATE`, increments `onboarding_step`, and
+marks onboarding `completed`/`is_onboarded=true` when the new step reaches
+`ONBOARDING_MAX_STEPS` (default `4`); otherwise `not_started` becomes
+`in_progress`. Success returns `201` with the full `InstructorInfo`.
+
+### Get
+
+`GET /instructor/api/v1/identification` requires a Bearer access token. It
+considers only rows with `identification` set and returns the highest-priority
+record: `under_review` → `pending_review` → `verified` → `rejected`, using
+version desc within each status. No match returns
+`404 {"detail": "Identification not found"}`.
+
+### Update
+
+`PATCH /instructor/api/v1/identification` requires both `identification_type`
+and `id_image`, with the same validation as create.
+
+- `under_review` returns
+  `403 {"detail": "Identification cannot be updated while verification is under review"}`.
+- `pending_review` replaces the identification JSON; if it is null, the supplied
+  values create it.
+- `verified`/`rejected` create a new `InstructorInfo` (`pending_review`,
+  version + 1) copied from the latest `verified` info, or the latest `rejected`
+  info when no verified record exists, with all JSON fields deep-copied.
+- The new image is stored under a new UUID key/URL; the old MinIO object is
+  kept.
+- Onboarding is not modified.
+
+PATCH returns `200` with the full `InstructorInfo`. Upload failures return
+`503`; failed commits roll back and delete only the newly uploaded object.
+
+Missing instructors and info records return `404`.
+
+## Instructor Payment Information
+
+### Create
+
+`POST /instructor/api/v1/payment_info` requires a Bearer access token and
+accepts:
+
+```json
+{
+  "full_name": "Ada Lovelace",
+  "account_number": "0123456789",
+  "bank": "Access Bank"
+}
+```
+
+Validation rules:
+
+- `full_name` is trimmed and limited to 200 characters.
+- `account_number` must be exactly 10 digits.
+- `bank` is trimmed and matched case-insensitively against `NIG_BANKS`,
+  canonicalized to the tuple value, and must be a supported Nigerian commercial,
+  microfinance, or mobile/PSB bank.
+- Extra fields are rejected with `422`.
+
+The endpoint resolves the latest `InstructorInfo` and returns
+`403 {"detail": "Payment info already exists"}` when `payment_info` is set.
+Otherwise it stores the validated JSON in `InstructorInfo.payment_info`, locks
+`Onboard` with `SELECT FOR UPDATE`, increments `onboarding_step`, and marks
+onboarding `completed`/`is_onboarded=true` when the new step reaches
+`ONBOARDING_MAX_STEPS` (default `4`); otherwise `not_started` becomes
+`in_progress`. Success returns `201` with the
+full `InstructorInfo`.
+
+### Get
+
+`GET /instructor/api/v1/payment_info` requires a Bearer access token. It
+considers only rows with `payment_info` set and returns the highest-priority
+record: `under_review` → `pending_review` → `verified` → `rejected`, using
+version desc within each status. No match returns
+`404 {"detail": "Payment info not found"}`.
+
+### Update
+
+`PATCH /instructor/api/v1/payment_info` accepts the same fields, all optional.
+An empty payload returns `422`.
+
+- `under_review` returns
+  `403 {"detail": "Payment info cannot be updated while verification is under review"}`.
+- `pending_review` merges supplied fields into its payment-info JSON; 404 when
+  payment info is null.
+- `verified`/`rejected` create a new `InstructorInfo` (`pending_review`,
+  version + 1) copied from the latest `verified` info, or the latest `rejected`
+  info when no verified record exists, with all JSON fields deep-copied.
+
+PATCH returns `200` with the full `InstructorInfo`. Onboarding is not modified.
+
 ## Instructor Registration
 
 `POST /instructor/api/v1/register` is public. It creates an instructor account
@@ -966,7 +1188,7 @@ The endpoint:
    `is_email_verified=False`.
 5. Inserts an `Onboard` row linked to the instructor with the default
    `not_started` status, step `0`, and no start/completion timestamps.
-6. Inserts an `InstructorDetail` row linked to the instructor with
+6. Inserts an `InstructorInfo` row linked to the instructor with
    `verification_status=pending_review` and `version=1`.
 7. Inserts an email `Notification` with
    `belongs_to=INSTRUCTOR`, `template_type=email_verification`,
@@ -1105,26 +1327,6 @@ six-digit code, overwrites the same token with
 transaction, and returns `200 {"message": "OTP resent successfully"}`. An
 unknown instructor returns `404 {"detail": "Instructor not found"}`; Redis
 failures return `503 {"detail": "Authentication service unavailable"}`.
-
-## Instructor Google Authentication
-
-`GET /instructor/api/v1/google?code=...&state=...` is public and is the
-browser-facing instructor OAuth callback. It exchanges the code and fetches the
-Google userinfo using instructor-local helpers. If no instructor exists, a new
-one is created with `is_email_verified=true`, `auth_method=google`, the default
-`instructor` role, and no password hash. Existing unverified instructors are
-marked verified without changing their `auth_method`.
-
-When 2FA is enabled, Google login creates the same hashed OTP challenge as
-password login and redirects to `{APP_HOST}/otp-verification?token=...`; no
-session or refresh cookie is created. Otherwise it creates the instructor
-session, sets the signed refresh cookie, and redirects to
-`{APP_HOST}/dashboard`.
-
-Any failure, including a missing code, HTTP error, invalid userinfo response,
-database error, or Redis error, redirects with `302` to
-`{APP_HOST}/{state}?msg=google_authentication_failed`. A request without
-`state` is rejected with `422`.
 
 ## Instructor Current Session
 
@@ -1585,19 +1787,27 @@ write and let the Beat job dispatch the registered task.
 | `PATCH` | `/instructor/api/v1/2fa` | Enable or disable instructor 2FA | Bearer token |
 | `POST` | `/instructor/api/v1/verify-otp` | Verify an instructor OTP challenge | Public |
 | `POST` | `/instructor/api/v1/resend-otp` | Replace an expired instructor OTP challenge | Public |
-| `GET` | `/instructor/api/v1/google` | Log in with a Google OAuth code and state | Public |
 | `GET` | `/instructor/api/v1/me` | Return the current instructor session identity | Bearer token |
 | `POST` | `/instructor/api/v1/logout` | Delete the instructor session and clear the refresh cookie | Bearer token |
 | `PATCH` | `/instructor/api/v1/verify-email` | Verify an instructor email address | Public |
 | `POST` | `/instructor/api/v1/email` | Request an instructor password-reset email | Public |
 | `PATCH` | `/instructor/api/v1/password-reset` | Reset an instructor password | Public |
-| `POST` | `/instructor/api/v1/professional_info` | Create professional info for the latest instructor detail | Bearer token |
-| `GET` | `/instructor/api/v1/professional_info` | Return professional info for the latest instructor detail | Bearer token |
-| `PATCH` | `/instructor/api/v1/professional_info` | Partially update professional info | Bearer token |
+| `POST` | `/instructor/api/v1/professional_info` | Store professional info on the latest instructor info | Bearer token |
+| `GET` | `/instructor/api/v1/professional_info` | Return the highest-priority info with professional info | Bearer token |
+| `PATCH` | `/instructor/api/v1/professional_info` | Update professional info or create a new info version | Bearer token |
 | `POST` | `/instructor/api/v1/profile-pic` | Upload or replace the instructor profile picture | Bearer token |
 | `DELETE` | `/instructor/api/v1/profile-pic` | Delete the instructor profile picture | Bearer token |
 | `POST` | `/instructor/api/v1/cover-image` | Upload or replace the instructor cover image | Bearer token |
 | `DELETE` | `/instructor/api/v1/cover-image` | Delete the instructor cover image | Bearer token |
+| `POST` | `/instructor/api/v1/education` | Create education for the latest instructor info | Bearer token |
+| `GET` | `/instructor/api/v1/education` | Return the highest-priority info with education | Bearer token |
+| `PATCH` | `/instructor/api/v1/education` | Update education or create a new info version | Bearer token |
+| `POST` | `/instructor/api/v1/identification` | Store identification on the latest instructor info | Bearer token |
+| `GET` | `/instructor/api/v1/identification` | Return the highest-priority info with identification | Bearer token |
+| `PATCH` | `/instructor/api/v1/identification` | Replace identification or create a new info version | Bearer token |
+| `POST` | `/instructor/api/v1/payment_info` | Store payment info on the latest instructor info | Bearer token |
+| `GET` | `/instructor/api/v1/payment_info` | Return the highest-priority info with payment info | Bearer token |
+| `PATCH` | `/instructor/api/v1/payment_info` | Update payment info or create a new info version | Bearer token |
 | `POST` | `/student/api/v1/login` | Log in and issue tokens | Public |
 | `GET` | `/student/api/v1/google` | Log in with a Google OAuth code and state | Public |
 | `GET` | `/student/api/v1/me` | Return the current session identity | Bearer token |
@@ -1622,14 +1832,17 @@ The suite covers authentication, login and token issuance, Google OAuth and
 required state-based failure redirects, current-session identity, logout and
 refresh-cookie clearing, profile lookup, profile name updates, profile-picture
 validation and UUID object keys, MinIO upload and overwrite behavior, instructor
-account/detail/professional-info/education/onboard/payment model defaults and
-constraints,
+account/info/onboard/payment model defaults and constraints,
 instructor registration validation, instructor login and 2FA OTP challenges,
 instructor OTP verification and resend, code hashing and expiry/TTL behavior,
-instructor Google login and 2FA redirects, instructor email verification,
-instructor password reset, instructor overview/2FA updates, instructor
-professional-info creation/lookup/partial updates, instructor profile-picture
-and cover-image upload/replace/delete, instructor
+instructor email verification, instructor password reset,
+instructor overview/2FA updates, instructor
+professional-info JSON creation/lookup/versioned updates, instructor
+profile-picture
+and cover-image upload/replace/delete, instructor education creation, lookup,
+versioned JSON updates, and certificate/onboarding validation, instructor
+identification creation/lookup/versioned updates, payment-info JSON
+creation/lookup/versioned updates, instructor
 current-session and logout routes, role defaults and the shared session
 contract,
 token TTL and cleanup, duplicate-email, Redis and transaction failure handling,
@@ -1654,23 +1867,26 @@ cleanup, Termii SMS delivery, and processed-notification caching.
   write.
 - SendGrid and Termii configuration defaults are placeholders and must be
   replaced before production use.
+- Existing MinIO deployments need the `identification` bucket created and made
+  publicly readable (the Compose `minio-init` service does this automatically).
 - There is no migration framework. Existing databases need the `notification`,
-  `outbox`, `instructor`, `instructor_detail`, `professional_info`, `education`,
-  `onboard`, `payment_info`, and `verification` tables created manually because
-  `AUTO_CREATE_TABLES` only creates missing tables on a fresh database. Existing
-  `student` tables also need `is_suspended` and `is_verified` boolean columns
-  added with `NOT NULL DEFAULT false`, plus a `role` column added with
+  `outbox`, `instructor`, `instructor_info`, `onboard`, `payment_info`, and
+  `verification` tables created manually because `AUTO_CREATE_TABLES` only
+  creates missing tables on a fresh database. Existing `instructor_detail`
+  tables should be renamed to `instructor_info`; the enum should be renamed to
+  `instructor_info_verification_status`; and the four nullable JSON columns
+  should be added. The legacy `education` and `professional_info` tables must be
+  migrated into `instructor_info.education` and
+  `instructor_info.professional_info`, respectively, and then dropped.
+  Existing `student` tables also need `is_suspended` and `is_verified` boolean
+  columns added with `NOT NULL DEFAULT false`, plus a `role` column added with
   `VARCHAR(20) NOT NULL DEFAULT 'student'`. Existing `instructor` tables need a
   `role` column added with `VARCHAR(20) NOT NULL DEFAULT 'instructor'`, plus
   nullable `profile_pic_url VARCHAR(2048)` and `cover_image_url VARCHAR(2048)`
-  columns; the old JSON `profile` column should be dropped after migrating data
-  into `professional_info`. Existing `professional_info` and `education` tables
-  need an `instructor_id UUID NOT NULL` column backfilled from
-  `instructor_detail`. The separate `instructor_profile` and `experience`
-  tables are removed and should be dropped. The `education` table should be
-  dropped/recreated with `instructor_detail_id` and the new enum. Existing
-  education data requires a manual backfill through `instructor_detail`. If an
-  earlier schema exists, drop the unused `release_after` column manually.
+  columns. The old JSON `profile` column should be dropped after migrating data
+  into `instructor_info.professional_info`. The separate `instructor_profile`
+  and `experience` tables are removed and should be dropped. If an earlier
+  schema exists, drop the unused `release_after` column manually.
 
 ## License
 

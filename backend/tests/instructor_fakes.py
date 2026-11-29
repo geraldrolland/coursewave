@@ -11,9 +11,8 @@ from app.main import create_app
 from app.security import hash
 from app.services.instructor.model import (
     Instructor,
-    InstructorDetail,
+    InstructorInfo,
     Onboard,
-    ProfessionalInfo,
 )
 from tests.helpers import build_settings
 
@@ -47,10 +46,9 @@ class FakeInstructorSession:
     def __init__(
         self,
         instructor: Instructor | None = None,
-        detail: InstructorDetail | None = None,
-        details: list[InstructorDetail] | None = None,
+        detail: InstructorInfo | None = None,
+        details: list[InstructorInfo] | None = None,
         onboard: Onboard | None = None,
-        professional_info: ProfessionalInfo | None = None,
     ) -> None:
         self.instructor = instructor
         self.detail = detail
@@ -60,7 +58,6 @@ class FakeInstructorSession:
             else ([detail] if detail is not None else [])
         )
         self.onboard = onboard
-        self.professional_info = professional_info
         self.added: list[Any] = []
         self.executed: list[Any] = []
         self.get_calls: list[tuple[Any, Any]] = []
@@ -70,12 +67,47 @@ class FakeInstructorSession:
 
     def _result_for(self, statement: Any) -> FakeScalarResult:
         entity = statement.column_descriptions[0].get("entity")
-        if entity is InstructorDetail:
-            return FakeScalarResult(self.details)
+        if entity is InstructorInfo:
+            items = list(self.details)
+            params = statement.compile().params
+            verification_status = params.get("verification_status_1")
+            if verification_status is not None:
+                items = [
+                    item
+                    for item in items
+                    if item.verification_status is verification_status
+                ]
+            statement_text = str(statement).upper()
+            if "EDUCATION IS NOT NULL" in statement_text:
+                items = [
+                    item for item in items if item.education is not None
+                ]
+            if "PROFESSIONAL_INFO IS NOT NULL" in statement_text:
+                items = [
+                    item
+                    for item in items
+                    if item.professional_info is not None
+                ]
+            if "IDENTIFICATION IS NOT NULL" in statement_text:
+                items = [
+                    item
+                    for item in items
+                    if item.identification is not None
+                ]
+            if "PAYMENT_INFO IS NOT NULL" in statement_text:
+                items = [
+                    item
+                    for item in items
+                    if item.payment_info is not None
+                ]
+
+            items.sort(
+                key=lambda item: (item.version, item.created_at),
+                reverse=True,
+            )
+            return FakeScalarResult(items)
         if entity is Onboard:
             return FakeScalarResult(self.onboard)
-        if entity is ProfessionalInfo:
-            return FakeScalarResult(self.professional_info)
         return FakeScalarResult(self.instructor)
 
     async def execute(self, statement: Any) -> FakeScalarResult:
