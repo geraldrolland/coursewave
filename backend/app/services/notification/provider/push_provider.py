@@ -28,8 +28,6 @@ class PushProvider(NotificationCacheMixin, BaseProvider):
         self,
         redis_client: SyncRedis | None = None,
     ) -> None:
-        settings = get_settings()
-        self.channel = settings.notification_topic
         self._redis_client = redis_client
 
     def _get_publisher(self) -> SyncRedis:
@@ -40,7 +38,7 @@ class PushProvider(NotificationCacheMixin, BaseProvider):
         return self._redis_client
 
     def process(self, notification: "Notification") -> None:
-        """Publish the notification payload to the configured Redis channel."""
+        """Publish the wrapped message to its configured Redis channel."""
 
         if self.is_notification_cached(notification):
             logger.info(
@@ -60,6 +58,14 @@ class PushProvider(NotificationCacheMixin, BaseProvider):
                     ) from exc
             if not isinstance(payload, dict):
                 raise ProviderError("Push notification payload is invalid")
+
+            channel = payload.get("channel")
+            message = payload.get("message")
+            if not isinstance(channel, str) or not channel.strip():
+                raise ProviderError("Push notification payload is invalid")
+            if not isinstance(message, dict):
+                raise ProviderError("Push notification payload is invalid")
+            channel = channel.strip()
         except ProviderError:
             raise
         except Exception as exc:
@@ -67,8 +73,8 @@ class PushProvider(NotificationCacheMixin, BaseProvider):
 
         try:
             self._get_publisher().publish(
-                self.channel,
-                json.dumps(payload),
+                channel,
+                json.dumps(message),
             )
         except Exception as exc:
             raise ProviderServiceNotAvailableError(
@@ -79,7 +85,7 @@ class PushProvider(NotificationCacheMixin, BaseProvider):
         logger.info(
             "Notification %s published to Redis channel %s",
             notification.notification_id,
-            self.channel,
+            channel,
         )
 
 

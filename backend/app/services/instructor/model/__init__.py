@@ -7,7 +7,6 @@ from app.services.instructor.model.instructor_info import (
     InstructorVerificationStatus,
 )
 from app.services.instructor.model.onboard import Onboard, OnboardingStatus
-from app.services.instructor.model.payment_info import PaymentInfo
 
 __all__ = [
     "AuthMethod",
@@ -17,5 +16,4 @@ __all__ = [
     "InstructorVerificationStatus",
     "Onboard",
     "OnboardingStatus",
-    "PaymentInfo",
 ]

@@ -19,11 +19,12 @@ from app.middleware.ratelimit import RateLimitMiddleware
 from app.middleware.refresh_token import RefreshTokenMiddleware
 from app.middleware.request_logger import RequestLoggerMiddleware
 from app.redis_config import create_redis_client
+from app.services.admin.model import Admin  # noqa: F401
+from app.services.admin.router import router as admin_router
 from app.services.instructor.model import (  # noqa: F401
     Instructor,
     InstructorInfo,
     Onboard,
-    PaymentInfo,
 )
 from app.services.instructor.router import (
     education_router,
@@ -41,6 +42,10 @@ from app.services.storage.minio import create_minio_client
 from app.services.student.model import Student  # noqa: F401
 from app.services.student.router import router as student_router
 from app.services.verification.model import Verification  # noqa: F401
+from app.services.verification.router import (
+    admin_router as verification_admin_router,
+)
+from app.services.verification.router import router as verification_router
 
 
 def create_app(
@@ -90,6 +95,7 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    app.include_router(admin_router)
     app.include_router(student_router)
     app.include_router(instructor_router)
     app.include_router(education_router)
@@ -97,6 +103,8 @@ def create_app(
     app.include_router(payment_info_router)
     app.include_router(professional_info_router)
     app.include_router(notification_router)
+    app.include_router(verification_router)
+    app.include_router(verification_admin_router)
 
     # add_middleware is LIFO: the last added middleware runs first.
     # Effective flow: CORS -> RequestLogger -> Auth -> RateLimit ->

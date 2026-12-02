@@ -390,6 +390,9 @@ def test_task_registry_contains_defined_tasks() -> None:
         "notification.process_notification"
     )
     assert TASK_REGISTRY["process_outbox"].name == OUTBOX_TASK_NAME
+    assert TASK_REGISTRY["verification_distributor"].name == (
+        "verification.verification_distributor"
+    )
 
 
 def test_outbox_beat_schedule_runs_every_ten_seconds() -> None:

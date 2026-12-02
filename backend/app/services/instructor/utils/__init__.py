@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import secrets
 import time
 from typing import TYPE_CHECKING, Any
@@ -14,7 +13,7 @@ from fastapi import HTTPException, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from minio import Minio
-from pydantic import SecretStr, ValidationError
+from pydantic import ValidationError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlmodel import col, select
@@ -26,7 +25,12 @@ from app.security import (
     create_refresh_token,
     hash,
 )
-from app.services.instructor.model import Instructor
+from app.services.account_utils import (
+    PASSWORD_PATTERN,
+    normalize_email as _normalize_email,
+    validate_password_strength,
+)
+from app.services.instructor.model import Instructor, InstructorInfo
 from app.services.notification.model import (
     Notification,
     NotificationAudience,
@@ -41,10 +45,6 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger("instructor_service.utils")
-
-PASSWORD_PATTERN = re.compile(
-    r"^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9\s]).{8,}$"
-)
 
 VERIFICATION_TOKEN_TTL_SECONDS = 120
 OTP_TOKEN_TTL_SECONDS = 86400
@@ -70,36 +70,12 @@ PASSWORD_RESET_SENT = (
 LOGOUT_UNAVAILABLE = "Logout service unavailable"
 
 
-def _normalize_email(value: str) -> str:
-    """Normalize an email address for storage and lookup."""
-
-    return value.strip().lower()
-
-
 def _normalize_token(value: str) -> str:
     """Trim an action token and reject empty values."""
 
     value = value.strip()
     if not value:
         raise ValueError("Token cannot be empty")
-    return value
-
-
-def validate_password_strength(value: SecretStr) -> SecretStr:
-    """Validate a password against the instructor account policy."""
-
-    password = value.get_secret_value()
-
-    if len(password) > 128:
-        raise ValueError("Password must be at most 128 characters")
-
-    if not PASSWORD_PATTERN.fullmatch(password):
-        raise ValueError(
-            "Password must be at least 8 characters and contain "
-            "an uppercase letter, a lowercase letter, a number, "
-            "and a special character"
-        )
-
     return value
 
 
@@ -195,6 +171,26 @@ def _authenticated_instructor_id(request: Request) -> UUID:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=INVALID_AUTH_SESSION,
         ) from exc
+
+
+def instructor_full_name(info: InstructorInfo) -> str:
+    """Return the instructor's display name from their profile snapshot."""
+
+    professional_info = info.professional_info or {}
+    full_name = professional_info.get("full_name")
+    if isinstance(full_name, str) and full_name.strip():
+        return full_name.strip()
+
+    parts = [
+        professional_info.get("first_name"),
+        professional_info.get("last_name"),
+    ]
+    name = " ".join(
+        part.strip()
+        for part in parts
+        if isinstance(part, str) and part.strip()
+    )
+    return name or "Instructor"
 
 
 async def _delete_uploaded_picture(
@@ -552,6 +548,7 @@ __all__ = [
     "_get_token_instructor_id",
     "_is_otp_expired",
     "_normalize_email",
+    "instructor_full_name",
     "_normalize_token",
     "_read_profile_picture",
     "_store_otp_challenge",

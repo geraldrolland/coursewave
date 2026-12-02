@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Instructor profile not approved</title>
+  </head>
+  <body>
+    <main>
+      <h1>Your instructor profile was not approved</h1>
+      <p>
+        Hi {{ full_name }}, we reviewed your instructor profile but could not
+        verify it at this time. Your profile has not been published.
+      </p>
+      {% if reason_for_rejection %}
+      <p>Reason: {{ reason_for_rejection }}</p>
+      {% endif %}
+      <p>
+        You can update your profile information and submit it for review again.
+      </p>
+    </main>
+  </body>
+</html>

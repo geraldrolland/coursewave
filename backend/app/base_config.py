@@ -71,6 +71,7 @@ class Settings(BaseSettings):
     minio_cover_bucket: str = "coverimages"
     minio_certificate_bucket: str = "certificate"
     minio_identification_bucket: str = "identification"
+    minio_professional_photo_bucket: str = "professional-photo"
     minio_secure: bool = False
 
     google_client_id: str = "GOOGLE_CLIENT_ID_PLACEHOLDER"

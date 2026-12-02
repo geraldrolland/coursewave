@@ -247,8 +247,13 @@ Email Templates
 - New service at
   backend/app/services/notification/template_manager/__init__.py.
 - TemplateType is a str enum with OTP = "otp",
-  EMAIL_VERIFICATION = "email_verification", and
-  FORGOT_PASSWORD = "forgot_password".
+  EMAIL_VERIFICATION = "email_verification",
+  FORGOT_PASSWORD = "forgot_password",
+  INSTRUCTOR_PROFILE_VERIFICATION_REQUEST =
+  "instructor profile verification request",
+  PROFILE_REVIEW_SUBMITTED = "profile_review_submitted",
+  INSTRUCTOR_PROFILE_VERIFIED = "instructor_profile_verified", and
+  INSTRUCTOR_PROFILE_REJECTED = "instructor_profile_rejected".
 - TemplateManager(type, content) normalizes either a string or TemplateType.
 - get_template() uses template_registery to select a template directory and
   pinned template version, then returns a frozen `template` dataclass with
@@ -279,8 +284,12 @@ Notification Providers
 - EmailProvider reads payload["template_type"], payload["content"], and the
   recipient from payload["to_email"] with payload["email"] as a fallback.
 - EMAIL_SUBJECT_REGISTRY contains "email_verification" -> "verify your email",
-  "otp" -> "your verification code", and "forgot_password" ->
-  "reset your password".
+  "otp" -> "your verification code", "forgot_password" ->
+  "reset your password", "instructor profile verification request" ->
+  "instructor profile verification request", "profile_review_submitted" ->
+  "profile review submitted", "instructor_profile_verified" ->
+  "Your instructor profile is verified and published", and
+  "instructor_profile_rejected" -> "Your instructor profile was not approved".
 - EmailProvider renders with TemplateManager and sends a SendGrid Mail object.
   Logic errors raise ProviderError. SendGrid client and non-2xx response errors
   raise ProviderServiceNotAvailableError (alias ProviderServiceNotAvailbleError).
@@ -289,10 +298,11 @@ Notification Providers
   recognizes them.
 - SendGrid settings use SENDGRID_API_KEY, SENDGRID_FROM_EMAIL, and
   SENDGRID_FROM_NAME, with placeholder defaults.
-- PushProvider inherits NotificationCacheMixin and BaseProvider. It publishes
-  notification.payload as JSON to the Redis pub/sub channel named by
-  notification_topic (default "notification") using the synchronous Redis
-  client. Redis publish errors become ProviderServiceNotAvailableError.
+- PushProvider inherits NotificationCacheMixin and BaseProvider. Push payloads
+  must be wrapped as {"channel": "<redis channel>", "message": {...}}. The
+  provider validates both fields and publishes message as JSON to channel using
+  the synchronous Redis client. Redis publish errors become
+  ProviderServiceNotAvailableError.
 - SMSProvider inherits NotificationCacheMixin and BaseProvider and sends
   notification.payload through the Termii SDK (termii-client). It fills
   from/type/channel defaults from settings and caches successful sends.
@@ -312,9 +322,12 @@ SSE Push Notifications
   /notification.
 - GET /notification/push is protected by AuthMiddleware and streams
   text/event-stream responses.
-- The endpoint reads the authenticated user ID from request.state.user, creates
-  an async Redis pubsub client, subscribes to notification_topic, and filters
-  messages by recipient_id (falling back to user_id).
+- Shared SSE helpers in app/services/notification/streaming.py decode Redis
+  messages, unwrap {"channel", "message"} payloads when present, read
+  recipient_id (falling back to user_id), and stream only matching messages.
+- GET /notification/push subscribes to notification_topic. The admin-only
+  GET /verification/api/v1/notify subscribes to
+  notification:verify-instructor and streams the same unwrapped message body.
 - Malformed and non-matching messages are skipped. Idle connections receive SSE
   keepalive comments. The pubsub subscription is unsubscribed and closed in a
   finally block.
@@ -342,10 +355,16 @@ Instructor Models
     id: UUID primary key (uuid4)
     instructor_id: UUID, required, indexed, FK to instructor.instructor_id
                    (not unique, so an instructor can have multiple info records)
+    assigned_to: nullable UUID, indexed, FK to admin.admin_id; set by the
+                 verification distributor
+    assign_date: nullable timezone-aware datetime, indexed; set to the
+                 distribution time by the verification distributor
     verification_status: InstructorVerificationStatus PENDING_REVIEW =
                          "pending_review", UNDER_REVIEW = "under_review",
                          REJECTED = "rejected", VERIFIED = "verified";
                          defaults to PENDING_REVIEW
+    rejection_reason: nullable text, default null; set only when an admin
+                      rejects the profile
     version: integer, default 1
     professional_info: nullable JSON object, default null
     education: nullable JSON object, default null
@@ -363,15 +382,6 @@ Instructor Models
     onboarding_step: integer, default 0
     onboarding_started_at: nullable timezone-aware datetime, default null
     onboarding_completed_at: nullable timezone-aware datetime, default null
-- PaymentInfo (table "payment_info") fields:
-    payment_info_id: UUID primary key (uuid4)
-    instructor_id: UUID, required, unique, indexed, FK to
-                   instructor.instructor_id
-    full_name: required, max 200 characters
-    account_number: required, max 64 characters
-    bank: required, max 255 characters
-    version_num: integer, default 1
-    created_at / updated_at: timezone-aware datetimes
 - Database enum names are instructor_auth_method,
   instructor_info_verification_status, and onboarding_status; all store
   lowercase values.
@@ -576,6 +586,104 @@ Student Account Flags
 - Student adds is_suspended and is_verified. Both are non-null booleans with a
   default of false. No route currently changes or enforces them.
 
+Admin Model
+- Admin (table "admin") fields:
+    admin_id: UUID primary key (uuid4)
+    email: required unique indexed string, max 320 characters
+    first_name: required string, max 100 characters
+    middle_name: nullable string, default null, max 100 characters
+    last_name: required string, max 100 characters
+    hashed_password: required Argon2 string, max 255 characters
+    profile_pic: nullable string, default null, max 2048 characters
+    status: AdminStatus ACTIVE = "active", INACTIVE = "inactive"; defaults to
+            ACTIVE and is non-null and indexed
+    pending_verification_num: integer, non-null, default 0
+    created_at / updated_at: timezone-aware datetimes
+- Admin is imported in app/main.py for table creation.
+- RoleEnum contains ADMIN = "admin", INSTRUCTOR = "instructor",
+  STUDENT = "student", and SUPER_ADMIN = "super_admin" in
+  app/services/permisson/role_permission; RequireRolePermission checks
+  request.state.user["role"] and returns 403 for a disallowed role.
+
+Admin Registration
+- POST /admin/api/v1/register is protected by AuthMiddleware and requires the
+  super_admin role. It is not in AUTH_EXCLUDE_PATHS.
+- The strict payload is email, password, confirm_password, first_name,
+  middle_name (nullable), last_name, and profile_pic (nullable). Email and
+  password use the shared account policy; names are trimmed; passwords must
+  match.
+- The route hashes the password with Argon2, creates an active Admin with
+  pending_verification_num=0, and returns
+  {admin_id, message: "Admin registered successfully"}.
+- Duplicate emails return 409 "Email is already registered"; validation errors
+  return 422; missing authentication returns 401 and non-super-admin roles
+  return 403.
+- No verification email is sent.
+
+Verification Submission
+- POST /verification/api/v1/submit is instructor-only at the router level.
+- It reads the instructor ID from request.state.user["id"], locks the newest
+  pending_review InstructorInfo with FOR UPDATE, changes it to under_review,
+  and inserts an Outbox row with task_name="verification_distributor",
+  argument={"instructor_id": "<id>"}, table="instructor_info", and
+  ref_id=<info ID>.
+- The status change and outbox row commit in one transaction.
+- No pending row returns 404 "Instructor info not found"; success returns 200
+  {"message": "Verification submitted successfully"}.
+
+Admin Verification Routes
+- GET /verification/api/v1/ is admin-only and accepts a strict Pydantic query
+  model with required status and optional cursor. Extra query fields are
+  rejected with 422.
+- status accepts UNDER_REVIEW, VERIFIED, or FAILED. FAILED maps to the stored
+  REJECTED value.
+- Results are filtered by assigned_to=<admin id> and assign_date IS NOT NULL,
+  ordered by assign_date ASC, id ASC, and limited to 25 per page. The response
+  is {"items": [full InstructorInfo JSON], "next_cursor": "..."}; next_cursor
+  is null on the last page.
+- The cursor is URL-safe base64 JSON containing assign_date and id. Invalid
+  cursors return 400 "Invalid cursor".
+- GET /verification/api/v1/notify is admin-only and streams SSE from
+  notification:verify-instructor, yielding only messages whose recipient_id
+  matches the authenticated admin.
+- GET /verification/api/v1/{instructor_info_id} is admin-only and returns the
+  full InstructorInfo only when assigned_to matches the authenticated admin;
+  otherwise it returns 404 "Instructor info not found".
+- PATCH /verification/api/v1/{instructor_info_id}/instructor-reviewed is
+  admin-only. Its strict payload is {status: VERIFIED|FAILED, i_confirm:
+  "confirm", reason_for_rejection: nullable text}. reason_for_rejection is
+  capped at 2000 characters and is rejected when status is VERIFIED; blank
+  values normalize to null.
+- The route locks the assigned InstructorInfo row, returns 404 when missing or
+  assigned to another admin, and 409 "Instructor info is not under review"
+  unless the current status is under_review.
+- It maps VERIFIED to verified and FAILED to rejected, stores/clears
+  rejection_reason, decrements Admin.pending_verification_num (floor zero),
+  and queues one instructor email plus its outbox row. The status, counter,
+  notification, and outbox commit in one transaction.
+
+Verification Distribution
+- verification.verification_distributor loads the newest under_review info with
+  FOR UPDATE, skips missing or already assigned rows, selects the active admin
+  with the lowest pending_verification_num (tie: created_at, admin_id) with
+  FOR UPDATE, increments the counter, and sets info.assigned_to and
+  info.assign_date to the same UTC timestamp.
+- With no active admin it calls Celery self.retry; max_retries=5,
+  default_retry_delay=10, acks_late=True, reject_on_worker_lost=True, and
+  acks_on_failure_or_timeout=False.
+- It creates an admin email Notification (template_type
+  "instructor profile verification request", content full_name/link,
+  to_email=admin.email), a push Notification wrapped as
+  {"channel": "notification:verify-instructor", "message": <full
+  InstructorInfo JSON plus recipient_id>}, and an instructor email
+  Notification (template_type "profile_review_submitted", content
+  full_name/submitted_at, to_email=instructor.email). Each notification gets
+  one Outbox row.
+- The instructor email thanks the instructor and states that review will take
+  48 to 72 days from the submission date.
+- All assignment and notification rows commit in one transaction; commit
+  failures roll back.
+
 Verification Model
 - Verification (table "verification") fields:
     id: UUID primary key (uuid4)
@@ -586,8 +694,8 @@ Verification Model
     status: VerificationStatus PENDING = "pending", VERIFIED = "verified",
             REJECTED = "rejected"; defaults to PENDING and is non-null
     verified_at: nullable timezone-aware datetime, default null
-    verified_by: nullable UUID, default null; no database FK yet because no
-                 Admin model exists
+    verified_by: nullable UUID, default null; remains a plain UUID for
+                 compatibility even though the Admin model now exists
     rejected_reason: nullable SQL Text, default null
     created_at / updated_at: timezone-aware datetimes
 - Database enum name is verification_status and stores lowercase values.
@@ -598,16 +706,17 @@ Verification Model
 Profile Pictures and MinIO
 - docker-compose.yml adds minio (API 9000, console 9001) and a one-shot
   minio-init service. minio-init waits for the server, creates the profilepics,
-  coverimages, certificate, and identification buckets with --ignore-existing,
-  sets anonymous download access on all four, and exits.
+  coverimages, certificate, identification, and professional-photo buckets with
+  --ignore-existing, sets anonymous download access on all five, and exits.
 - The backend depends on minio-init with service_completed_successfully. MinIO
   root credentials come from MINIO_ROOT_USER and MINIO_ROOT_PASSWORD, defaulting
   to coursewave and coursewave-secret.
 - Settings: minio_endpoint (minio:9000 in Compose, localhost:9000 by default),
   minio_public_url, minio_access_key, minio_secret_key, minio_bucket
   (profilepics), minio_cover_bucket (coverimages), minio_certificate_bucket
-  (certificate), minio_identification_bucket (identification), and
-  minio_secure (false).
+  (certificate), minio_identification_bucket (identification),
+  minio_professional_photo_bucket (professional-photo), and minio_secure
+  (false).
 - Profile update route: PATCH /student/api/v1/profile, protected automatically
   by AuthMiddleware, multipart/form-data fields first_name, middlename, and
   profile_pic.
@@ -780,12 +889,12 @@ Completed
 - Added instructor SQLModels: Instructor (unique required email,
   verification/2FA defaults, nullable password_hash, AuthMethod),
   InstructorInfo (non-unique instructor_id FK, verification status, version,
-  JSON professional/education/payment/identification snapshots), PaymentInfo
-  (unique instructor_id FK, version_num), and Onboard (unique instructor_id FK,
-  onboarding status/step/timestamps), and registered all four for table
-  creation. The separate InstructorProfile, Experience, Education, and
-  ProfessionalInfo models were removed; professional and education data are
-  stored in InstructorInfo JSON fields.
+  JSON professional/education/payment/identification snapshots), and Onboard
+  (unique instructor_id FK, onboarding status/step/timestamps), and registered
+  all three for table creation. The separate InstructorProfile, Experience,
+  Education, ProfessionalInfo, and PaymentInfo models were removed;
+  professional, education, payment, and identification data are stored in
+  InstructorInfo JSON fields.
 - Added Student.is_suspended and Student.is_verified, both defaulting to false.
 - Added the Verification SQLModel with a UUID id, indexed instructor_id FK, JSON
   id_verification/academic_verification, VerificationStatus defaulting to
@@ -886,19 +995,21 @@ Completed
   under_review/pending_review/verified/rejected status priority.
 - Added PATCH /instructor/api/v1/2fa with strict boolean validation, idempotent
   already-enabled/disabled responses, update commits, and rollback.
-- Rewrote the professional-info POST/GET/PATCH routes to store
-  InstructorInfo.professional_info JSON. POST validates the JSON payload,
+- Rewrote the professional-info POST/GET/PATCH routes to accept multipart form
+  data and store InstructorInfo.professional_info JSON. POST parses
+  expertise/social_links JSON strings, uploads the required professional_photo
+  to the professional-photo bucket, stores professional_photo_url in the JSON,
   returns 403 when the field is already set, updates onboarding (completed at
-  onboarding_max_steps (default 4), otherwise not_started -> in_progress), and
-  returns the full
-  InstructorInfo. GET selects only rows with professional_info set using
-  under_review -> pending_review -> verified -> rejected and version-desc
-  ordering. PATCH merges non-null fields, rejects empty payloads with 422,
-  returns 403 for under_review, updates pending_review in place, and creates a
-  new pending_review info (version + 1) with deep-copied JSON for
-  verified/rejected.
+  onboarding_max_steps, default 4), and returns the full InstructorInfo. GET
+  selects only rows with professional_info set using under_review ->
+  pending_review -> verified -> rejected and version-desc ordering. PATCH
+  merges non-null form fields, optionally replaces the photo under a new UUID
+  key while keeping the old object, rejects empty forms with 422, returns 403
+  for under_review, updates pending_review in place, and creates a new
+  pending_review info (version + 1) with deep-copied JSON for verified/rejected.
 - Removed the ProfessionalInfo SQLModel/table and professional_info_gender
-  enum.
+  enum. Removed the PaymentInfo SQLModel/table; payment info is stored in
+  InstructorInfo.payment_info JSON.
 - Added minio_cover_bucket (coverimages), MINIO_COVER_BUCKET environment
   examples, Compose environment, and coverimages bucket creation in minio-init.
 - Removed the separate InstructorProfile model/table.
@@ -918,6 +1029,21 @@ Completed
   24-hour TTLs, POST verification, expired-token handling, and resend behavior.
 - Updated existing tests for role defaults and the exact {id, email, role}
   session contract.
+- Added the Admin SQLModel, InstructorInfo.assigned_to FK, RequireRolePermission
+  with RoleEnum, POST /verification/api/v1/submit, and the
+  verification.verification_distributor Celery task with email/push/outbox
+  delivery.
+- Added the instructor profile verification email template and subject, plus
+  Celery task import, route, and outbox registry entries.
+- Added InstructorInfo.assign_date, admin list/detail/notify routes, strict
+  status filtering, cursor pagination, wrapped push payloads, shared SSE
+  unwrapping, and the profile_review_submitted instructor email.
+- Added InstructorInfo.rejection_reason and the admin final-review PATCH route
+  with confirmation/status validation, assignment locking, admin counter
+  decrement, instructor outcome emails, and transactional outbox delivery.
+- Added STUDENT and SUPER_ADMIN roles, admin profile/password fields, the
+  super-admin-only POST /admin/api/v1/register route, shared account validation
+  helpers, and admin registration tests.
 - Updated README.md, backend/README.md, and this context file.
 
 Active
@@ -942,7 +1068,9 @@ Next Move
   creation, JSON storage, lookup, and versioned updates, instructor registration
   and login with optional 2FA,
   onboarding step/status transitions, Redis pub/sub push plus SSE streaming,
-  verification model, student suspension/verification flags, profile-picture
+  verification model, role-gated verification submission and admin
+  distribution/review endpoints, student suspension/verification flags,
+  profile-picture
   overwrite, and student utility extraction flows are complete and validated
   with unit tests.
 
@@ -950,22 +1078,28 @@ Next Move
 Known Gaps
 - There is no general-purpose notification enqueue endpoint. New producers
   should insert an Outbox row in the same transaction as their business write.
+- No admin creation, authentication, or profile-review endpoints exist yet; the
+  distributor requires active Admin rows to be provisioned separately.
 - SendGrid, Termii, and Google OAuth defaults are placeholders that must be
   replaced.
-- Existing MinIO deployments need the identification bucket created and made
-  publicly readable; Compose minio-init handles this automatically.
+- Existing MinIO deployments need the identification and professional-photo
+  buckets created and made publicly readable; Compose minio-init handles this
+  automatically.
 - Password reset does not invalidate existing access or refresh sessions.
 - OTP challenges created before the hashed-challenge change use the old plaintext
   otp_code payload and are rejected; affected instructors must log in again.
 - No migration framework exists. Existing databases need the notification,
-  outbox, instructor, instructor_info, onboard, payment_info, and verification
-  tables created manually because create_all only creates missing tables on a
-  fresh database. Existing instructor_detail tables should be renamed to
+  outbox, instructor, instructor_info, onboard, verification, and admin tables
+  created manually because create_all only creates missing tables on a fresh
+  database. Existing instructor_detail tables should be renamed to
   instructor_info, the enum renamed to instructor_info_verification_status, and
   nullable JSON columns professional_info, education, payment_info, and
-  identification added. Existing education and professional_info rows must be
-  migrated into InstructorInfo.education and InstructorInfo.professional_info,
-  respectively, and both legacy tables dropped. Existing student tables also
+  identification added. Existing instructor_info tables also need a nullable
+  assigned_to UUID column referencing admin.admin_id. Existing
+  education, professional_info, and payment_info rows must be migrated into
+  InstructorInfo.education, InstructorInfo.professional_info, and
+  InstructorInfo.payment_info respectively, and all three legacy tables dropped.
+  Existing student tables also
   need is_suspended and is_verified boolean columns added with NOT NULL DEFAULT
   false, plus role VARCHAR(20) NOT NULL DEFAULT 'student'. Existing instructor
   tables need role VARCHAR(20) NOT NULL DEFAULT 'instructor', nullable
@@ -978,8 +1112,8 @@ Known Gaps
 
 Validation Results
 ------------------
-- pytest -q: 659 passed, no warnings.
-- Instructor-focused suite (pytest -k instructor): 311 passed.
+- pytest -q: 697 passed, no warnings.
+- Instructor-focused suite (pytest -k instructor): 323 passed, 373 deselected.
 - compileall: passed.
 - pip check: no broken requirements.
 - git diff --check: passed; Git reported only LF-to-CRLF checkout warnings.
@@ -1042,17 +1176,16 @@ Validation Results
   updates, verified/rejected versioning with deep-copied JSON, 10-digit account
   validation, empty/invalid payloads, onboarding max-step transitions, auth
   errors, and commit rollback.
-- Instructor professional-info tests cover POST model creation on the latest
-  detail, GET lookup, PATCH column updates, the under_review 403, pending-detail
-  backfill from an earlier version, verified/rejected version creation,
-  missing-detail/info 404s, optional fields, social-link rules,
-  gender/expertise/year validation, auth/instructor errors, and rollback.
+- Instructor professional-info tests cover multipart creation with required
+  professional photos, JSON-encoded expertise/social_links, photo
+  bucket/UUID/validation, full-info responses, GET status priority/version
+  selection, PATCH field updates and photo replacement (old object kept),
+  under_review 403, pending updates/404, verified/rejected versioning with
+  deep-copied JSON, empty/invalid forms, auth errors, onboarding max-step
+  completion, and MinIO/commit cleanup.
 - Instructor overview/2FA tests cover status priority, version ordering, no-detail
   handling, payload shape, idempotent 2FA messages, strict boolean validation,
   updates, and rollback.
-- Professional-info POST tests cover the locked onboard row, step increments,
-  not_started -> in_progress, step-6 completion, status preservation, missing
-  onboard, and atomic commit behavior.
 - docker compose config could not be run because the Docker CLI is not
   installed. The Compose YAML was parsed with PyYAML and contains:
   coursewave, worker, dlq-consumer, postgres, redis, rabbitmq.
@@ -1102,9 +1235,6 @@ Relevant Files
   Instructor SQLModel with AuthMethod, unique email, non-null role defaulting to
   "instructor", verification/2FA defaults, nullable password_hash, nullable
   profile_pic_url, nullable cover_image_url, and auth_method.
-- backend/app/services/instructor/model/payment_info.py
-  PaymentInfo SQLModel with unique instructor_id FK, full_name, account_number,
-  bank, and version_num.
 - backend/app/services/instructor/router/instructor.py
   Instructor registration, login, OTP verification/resend, current session,
   logout, profile-picture upload/delete, email verification,
@@ -1117,9 +1247,11 @@ Relevant Files
   keys, max-step onboarding completion, and commit cleanup.
 - backend/app/services/instructor/router/professional_info.py
   Professional-info POST/GET/PATCH routes backed by
-  InstructorInfo.professional_info JSON, status-priority GET selection,
-  under_review gating, pending updates, verified/rejected version creation with
-  deep-copied JSON, max-step onboarding completion, and commit rollback.
+  InstructorInfo.professional_info JSON, multipart expertise/social_links
+  parsing, required professional_photo upload on POST, optional photo
+  replacement on PATCH, status-priority GET selection, under_review gating,
+  pending updates, verified/rejected version creation with deep-copied JSON,
+  max-step onboarding completion, and MinIO/commit rollback.
 - backend/app/services/instructor/router/identification.py
   Identification POST/GET/PATCH routes backed by
   InstructorInfo.identification JSON, identification_type and id_image
@@ -1137,8 +1269,10 @@ Relevant Files
 - backend/app/services/instructor/schema/__init__.py
   Strict instructor registration/login/OTP/resend/email-verification/
   password-reset/profile-picture multipart requests, education/identification
-  forms, payment-info JSON requests with NIG_BANKS validation, plus
-  registration, accessToken, profile-picture, message, and /me responses.
+  forms, professional-info multipart create/update forms with professional_photo
+  validation and JSON-string expertise/social_links parsing, payment-info JSON
+  requests with NIG_BANKS validation, plus registration, accessToken,
+  profile-picture, message, and /me responses.
 - backend/app/services/instructor/utils/__init__.py
   Instructor-local password validation, link builders, notification/outbox
   builders, login sessions, Argon2 OTP hashing, expiry checks, OTP/reset token
@@ -1156,6 +1290,18 @@ Relevant Files
   Verification SQLModel with VerificationStatus, indexed instructor_id FK, JSON
   id_verification/academic_verification, nullable verifier fields, Text
   rejected_reason, and timestamps.
+- backend/app/services/verification/router/__init__.py
+  Instructor submit route plus the admin list/detail/notify router, strict
+  status query model, cursor helpers, assignment filtering, and SSE streaming.
+- backend/app/services/verification/schema/__init__.py
+  Submission response, admin list query/status enums, full admin info response,
+  and cursor-paginated list response.
+- backend/app/services/verification/task/verification_distributor.py
+  Celery distribution task with assignment date, least-loaded admin selection,
+  admin/instructor notifications, wrapped push payloads, and outbox rows.
+- backend/app/services/notification/streaming.py
+  Shared SSE authentication, Redis payload decoding/unwrapping, recipient
+  filtering, and pub/sub cleanup helpers.
 - backend/app/services/notification/model/notification.py
   Notification SQLModel, NotificationType/Audience/Status enums, JSON payload,
   and timestamps. The send() method is removed.
@@ -1199,6 +1345,16 @@ Relevant Files
   OTP email body rendered with the `otp_code` content key.
 - backend/templates/email/email_verification/v1.html
   Email verification body rendered with the `link` content key.
+- backend/templates/email/instructor_profile_verification_request/v1.html
+  Admin review-request body rendered with `full_name` and `link`.
+- backend/templates/email/profile_review_submitted/v1.html
+  Instructor submission-confirmation body rendered with `full_name` and
+  `submitted_at`.
+- backend/templates/email/instructor_profile_verified/v1.html
+  Verified-and-published instructor body rendered with `full_name`.
+- backend/templates/email/instructor_profile_rejected/v1.html
+  Rejected instructor body rendered with `full_name` and optional
+  `reason_for_rejection`.
 - backend/tests/test_template_manager.py
   Registry, enum/string input, rendering, metadata, frozen dataclass, and error
   tests.
@@ -1256,14 +1412,14 @@ Relevant Files
   minio-init; shared backend environment with SendGrid, Redis pub/sub,
   Termii, and MinIO settings.
 - backend/app/services/storage/minio.py
-  MinIO client factory, profile-picture and cover-image object-key/URL helpers,
-  upload, and delete operations.
+  MinIO client factory, profile-picture/cover/certificate/identification/
+  professional-photo object-key/URL helpers, upload, and delete operations.
 - backend/tests/test_profile.py
   Profile lookup, name updates, multipart upload validation, UUID object keys,
   existing-key overwrite behavior, and MinIO/database failure handling.
 - backend/tests/test_instructor_model.py
-  Instructor, InstructorInfo, Onboard, and PaymentInfo defaults, nullability,
-  constraints, enum names/values, JSON snapshots, and foreign-key targets.
+  Instructor, InstructorInfo, and Onboard defaults, nullability, constraints,
+  enum names/values, JSON snapshots, and foreign-key targets.
 - backend/tests/test_instructor_professional_info.py
   JSON professional-info creation, onboarding max-step completion and SELECT FOR
   UPDATE, GET status priority/version selection, PATCH under_review 403, pending
@@ -1334,6 +1490,16 @@ Relevant Files
 - backend/tests/test_verification_model.py
   Verification defaults, nullability, enum name/values, JSON types, Text
   rejected_reason, instructor FK target, and absent verified_by FK.
+- backend/tests/test_verification_submit.py
+  Instructor-only submission, pending-row locking/status transition, outbox
+  payload, and failure/rollback behavior.
+- backend/tests/test_verification_distributor.py
+  Least-loaded admin selection, assignment date, admin and instructor
+  notifications, wrapped push payloads, outbox rows, retry, and rollback.
+- backend/tests/test_verification_admin.py
+  Admin role enforcement, strict status/query validation, assignment filtering,
+  ordering, cursor pagination, detail ownership, SSE recipient filtering, final
+  review decisions, rejection reasons, email/outbox queuing, and rollback.
 - backend/README.md and README.md
   Architecture, middleware, auth, cache, rate-limit, profile-picture and MinIO,
   notification, provider, SSE, Celery, Redis pub/sub, Termii, and testing
@@ -1403,18 +1569,21 @@ Important Context
 - Instructor 2FA: PATCH /instructor/api/v1/2fa accepts a strict boolean and
   returns already-enabled/disabled or enabled/disabled-successfully messages.
 - Instructor professional info: POST /instructor/api/v1/professional_info is
-  protected and JSON-backed. It resolves the latest InstructorInfo, returns 403
-  when professional_info is already set, updates onboarding (completed at
-  onboarding_max_steps (default 4), otherwise not_started -> in_progress),
-  stores the validated payload in
-  InstructorInfo.professional_info, and returns 201 with the full info. GET
-  selects only rows with professional_info set using under_review ->
-  pending_review -> verified -> rejected and version-desc ordering. PATCH
-  requires at least one field (422 otherwise), returns 403 for under_review,
-  updates pending_review in place (404 if professional_info is null), and for
-  verified/rejected creates a new pending_review info with version + 1 and
-  deep-copied professional_info/education/payment_info/identification from the
-  latest verified (fallback rejected) info before applying updates.
+  protected and multipart. It accepts the profile fields, JSON-encoded
+  expertise/social_links strings, and a required professional_photo
+  (jpeg/jpg/png, <= 5 MB), uploads the photo to the professional-photo bucket
+  under a bare UUID key, stores the profile JSON plus professional_photo_url in
+  InstructorInfo.professional_info, returns 403 when already set, updates
+  onboarding (completed at onboarding_max_steps, default 4), and returns 201
+  with the full info. GET selects only rows with professional_info set using
+  under_review -> pending_review -> verified -> rejected and version-desc
+  ordering. PATCH accepts optional multipart fields/photo, requires at least
+  one (422 otherwise), returns 403 for under_review, updates pending_review in
+  place (404 if professional_info is null), and for verified/rejected creates a
+  new pending_review info with version + 1 and deep-copied
+  professional_info/education/payment_info/identification from the latest
+  verified (fallback rejected) info. Replaced photos use a new UUID key; old
+  objects are kept.
 - Instructor profile picture: POST /instructor/api/v1/profile-pic is protected
   and multipart with exactly one .jpg/.jpeg profile_pic field and no extras.
   It creates a UUID key/URL when none exists, otherwise overwrites the existing
@@ -1558,11 +1727,17 @@ Important Context
 - The task skips every status other than pending. Provider failures raise
   Reject(requeue=True) and leave the status pending; the DLQ consumer is the
   only component that marks a notification failed.
-- TemplateManager accepts `otp`, `email_verification`, or `forgot_password` as
-  either a string or TemplateType. Email verification and forgot-password
-  templates use the `link` content key; OTP templates use `otp_code`. Rendered
-  templates expose body, version_number, and template_path; subjects are
-  provider-owned.
+- TemplateManager accepts `otp`, `email_verification`, `forgot_password`,
+  `instructor profile verification request`, `profile_review_submitted`,
+  `instructor_profile_verified`, or `instructor_profile_rejected` as either a
+  string or TemplateType. Email verification, forgot-password, and
+  profile-verification templates use the `link` content key; OTP templates use
+  `otp_code`; profile verification also uses `full_name`;
+  profile_review_submitted uses `full_name` and `submitted_at` and states a
+  48-to-72-day review window; instructor_profile_verified uses `full_name`;
+  instructor_profile_rejected uses `full_name` and optional
+  `reason_for_rejection`. Rendered templates expose body, version_number, and
+  template_path; subjects are provider-owned.
 - Notification has no send() method. The task resolves ProviderManager using
   notification.type and calls provider.process(notification).
 - ProviderManager has email, push, and sms providers registered. Email
@@ -1571,16 +1746,25 @@ Important Context
 - EmailProvider raises ProviderError for payload/rendering/message-building
   failures and ProviderServiceNotAvailableError for SendGrid client or non-2xx
   response failures.
-- PushProvider publishes notification.payload as JSON to the Redis pub/sub
-  channel named by notification_topic. Redis errors become
-  ProviderServiceNotAvailableError.
+- PushProvider requires {"channel": <redis channel>, "message": {...}},
+  validates both fields, and publishes message as JSON to channel. Redis errors
+  become ProviderServiceNotAvailableError.
 - SMSProvider sends notification.payload through termii-client
   messaging.send, fills from/type/channel defaults from Termii settings, and
   uses NotificationCacheMixin before and after delivery.
 - GET /notification/push is protected and streams text/event-stream data from
-  the notification_topic Redis channel. Messages are filtered by recipient_id
+  the notification_topic Redis channel. Shared streaming helpers unwrap
+  {"channel", "message"} payloads when present and filter by recipient_id
   (user_id fallback); malformed and non-matching messages are skipped. The
   pubsub connection is unsubscribed and closed on disconnect.
+- GET /verification/api/v1/notify is admin-only and streams from
+  notification:verify-instructor with the same recipient filtering.
+- PATCH /verification/api/v1/{instructor_info_id}/instructor-reviewed is
+  admin-only, requires {status: VERIFIED|FAILED, i_confirm: "confirm",
+  reason_for_rejection?: text}, locks the assigned info, rejects non-under_review
+  rows with 409, persists verified/rejected plus optional reason, decrements the
+  admin pending counter, and commits the instructor email notification and outbox
+  row in one transaction.
 - Processed notification cache key:
   notification:processed:<type>:<notification_id>; value "processed"; TTL 240
   seconds. Cache errors fail open.

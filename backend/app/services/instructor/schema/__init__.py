@@ -1,5 +1,6 @@
 """Request and response schemas for the instructor service."""
 
+import json
 from datetime import datetime
 from pathlib import PurePath
 from typing import Any, Literal, Self
@@ -49,6 +50,14 @@ IDENTIFICATION_IMAGE_CONTENT_TYPES = {
     ".png": "image/png",
 }
 IDENTIFICATION_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+
+PROFESSIONAL_PHOTO_EXTENSIONS = frozenset({".jpeg", ".jpg", ".png"})
+PROFESSIONAL_PHOTO_CONTENT_TYPES = {
+    ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+}
+PROFESSIONAL_PHOTO_MAX_BYTES = 5 * 1024 * 1024
 
 NIG_BANKS: tuple[str, ...] = (
     "9 Payment Service Bank",
@@ -425,6 +434,54 @@ def _validate_certificate_upload(upload: UploadFile) -> UploadFile:
     return upload
 
 
+def _parse_json_form_value(value: object) -> object:
+    """Parse a JSON string supplied through a multipart form field."""
+
+    if (
+        isinstance(value, list)
+        and len(value) == 1
+        and isinstance(value[0], str)
+    ):
+        value = value[0]
+
+    if not isinstance(value, str):
+        return value
+
+    value = value.strip()
+    if not value:
+        return None
+
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Field must contain valid JSON") from exc
+
+
+def _validate_professional_photo(upload: UploadFile) -> UploadFile:
+    """Validate an instructor professional photo upload."""
+
+    filename = (upload.filename or "").strip()
+    if not filename:
+        raise ValueError("Professional photo filename cannot be empty")
+
+    extension = PurePath(filename).suffix.lower()
+    if extension not in PROFESSIONAL_PHOTO_EXTENSIONS:
+        raise ValueError(
+            "Professional photo must be a .jpeg, .jpg, or .png file"
+        )
+
+    if upload.size is None:
+        raise ValueError("Professional photo size cannot be determined")
+
+    if upload.size <= 0:
+        raise ValueError("Professional photo cannot be empty")
+
+    if upload.size > PROFESSIONAL_PHOTO_MAX_BYTES:
+        raise ValueError("Professional photo must be 5 MB or smaller")
+
+    return upload
+
+
 def _validate_identification_image(upload: UploadFile) -> UploadFile:
     """Validate an identification image upload."""
 
@@ -679,6 +736,7 @@ class InstructorInfoResponse(BaseModel):
     id: UUID
     instructor_id: UUID
     verification_status: InstructorVerificationStatus
+    rejection_reason: str | None
     version: int
     professional_info: dict[str, Any] | None
     education: dict[str, Any] | None
@@ -705,7 +763,7 @@ class InstructorSocialLinks(BaseModel):
 
 
 class InstructorProfileUpdateRequest(BaseModel):
-    """Partial JSON profile payload accepted by the PATCH endpoint."""
+    """Partial multipart profile payload accepted by the PATCH endpoint."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -726,6 +784,31 @@ class InstructorProfileUpdateRequest(BaseModel):
         default=None,
         min_length=1,
     )
+    professional_photo: UploadFile | None = None
+
+    @field_validator("expertise", "social_links", mode="before")
+    @classmethod
+    def parse_json_field(cls, value: object) -> object:
+        return _parse_json_form_value(value)
+
+    @field_validator(
+        "first_name",
+        "middle_name",
+        "last_name",
+        "country_of_residence",
+        "state",
+        "city",
+        "bio",
+        "headline",
+        "current_occupation",
+        "company",
+        mode="before",
+    )
+    @classmethod
+    def blank_text_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator(
         "first_name",
@@ -764,6 +847,16 @@ class InstructorProfileUpdateRequest(BaseModel):
 
         return normalized
 
+    @field_validator("professional_photo")
+    @classmethod
+    def validate_professional_photo(
+        cls,
+        value: UploadFile | None,
+    ) -> UploadFile | None:
+        if value is None:
+            return None
+        return _validate_professional_photo(value)
+
     @model_validator(mode="after")
     def validate_at_least_one_field(self) -> Self:
         values = (
@@ -781,15 +874,28 @@ class InstructorProfileUpdateRequest(BaseModel):
             self.current_occupation,
             self.company,
             self.social_links,
+            self.professional_photo,
         )
         if all(value is None for value in values):
             raise ValueError("At least one field must be provided")
 
         return self
 
+    @property
+    def professional_photo_content_type(self) -> str | None:
+        """Return the professional photo content type when supplied."""
+
+        if self.professional_photo is None:
+            return None
+
+        extension = PurePath(
+            self.professional_photo.filename or ""
+        ).suffix.lower()
+        return PROFESSIONAL_PHOTO_CONTENT_TYPES[extension]
+
 
 class InstructorProfileCreateRequest(BaseModel):
-    """JSON profile payload accepted by the instructor profile endpoint."""
+    """Multipart profile payload accepted by the instructor profile endpoint."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -807,6 +913,12 @@ class InstructorProfileCreateRequest(BaseModel):
     current_occupation: str = Field(min_length=1, max_length=255)
     company: str | None = Field(default=None, max_length=255)
     social_links: list[InstructorSocialLinks] = Field(min_length=1)
+    professional_photo: UploadFile
+
+    @field_validator("expertise", "social_links", mode="before")
+    @classmethod
+    def parse_json_field(cls, value: object) -> object:
+        return _parse_json_form_value(value)
 
     @field_validator(
         "first_name",
@@ -823,6 +935,13 @@ class InstructorProfileCreateRequest(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("Field cannot be empty")
+        return value
+
+    @field_validator("middle_name", "company", mode="before")
+    @classmethod
+    def blank_optional_text(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("middle_name", "company")
@@ -847,6 +966,20 @@ class InstructorProfileCreateRequest(BaseModel):
             normalized.append(item)
 
         return normalized
+
+    @field_validator("professional_photo")
+    @classmethod
+    def validate_professional_photo(cls, value: UploadFile) -> UploadFile:
+        return _validate_professional_photo(value)
+
+    @property
+    def professional_photo_content_type(self) -> str:
+        """Return the professional photo content type."""
+
+        extension = PurePath(
+            self.professional_photo.filename or ""
+        ).suffix.lower()
+        return PROFESSIONAL_PHOTO_CONTENT_TYPES[extension]
 
 
 __all__ = [
@@ -876,6 +1009,9 @@ __all__ = [
     "InstructorProfilePictureMetadata",
     "InstructorProfileUpdateRequest",
     "InstructorRegisterRequest",
+    "PROFESSIONAL_PHOTO_CONTENT_TYPES",
+    "PROFESSIONAL_PHOTO_EXTENSIONS",
+    "PROFESSIONAL_PHOTO_MAX_BYTES",
     "InstructorRegisterResponse",
     "InstructorResendOtpRequest",
     "InstructorSocialLinks",

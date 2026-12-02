@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import JSON
+from sqlalchemy import JSON, Text
 
 from app.services.instructor.model import (
     AuthMethod,
@@ -11,7 +11,6 @@ from app.services.instructor.model import (
     InstructorVerificationStatus,
     Onboard,
     OnboardingStatus,
-    PaymentInfo,
 )
 
 
@@ -57,17 +56,6 @@ def make_instructor_info(
     return InstructorInfo(instructor_id=instructor_id)
 
 
-def make_payment_info(instructor_id: UUID) -> PaymentInfo:
-    """Build payment information with all required fields."""
-
-    return PaymentInfo(
-        instructor_id=instructor_id,
-        full_name="Ada Lovelace",
-        account_number="0123456789",
-        bank="Example Bank",
-    )
-
-
 def test_onboard_defaults_and_constraints() -> None:
     instructor = Instructor(email="ada@example.com")
     onboard = make_onboard(instructor.instructor_id)
@@ -107,6 +95,9 @@ def test_instructor_info_defaults_and_constraints() -> None:
     assert InstructorInfo.__tablename__ == "instructor_info"
     assert isinstance(detail.id, UUID)
     assert detail.version == 1
+    assert detail.assigned_to is None
+    assert detail.assign_date is None
+    assert detail.rejection_reason is None
     assert detail.professional_info is None
     assert detail.education is None
     assert detail.payment_info is None
@@ -130,11 +121,17 @@ def test_instructor_info_defaults_and_constraints() -> None:
     assert table.c.instructor_id.unique is not True
     assert table.c.instructor_id.nullable is False
     assert table.c.instructor_id.index is True
+    assert table.c.assigned_to.nullable is True
+    assert table.c.assigned_to.index is True
+    assert table.c.assign_date.nullable is True
+    assert table.c.assign_date.index is True
     assert table.c.verification_status.nullable is False
     assert (
         table.c.verification_status.type.name
         == "instructor_info_verification_status"
     )
+    assert isinstance(table.c.rejection_reason.type, Text)
+    assert table.c.rejection_reason.nullable is True
     assert table.c.version.nullable is False
 
     for column_name in (
@@ -151,21 +148,5 @@ def test_instructor_info_defaults_and_constraints() -> None:
 
     foreign_key = next(iter(table.c.instructor_id.foreign_keys))
     assert foreign_key.target_fullname == "instructor.instructor_id"
-
-
-def test_payment_info_defaults_and_constraints() -> None:
-    instructor = Instructor(email="ada@example.com")
-    payment_info = make_payment_info(instructor.instructor_id)
-    table = PaymentInfo.__table__
-
-    assert isinstance(payment_info.payment_info_id, UUID)
-    assert payment_info.version_num == 1
-    assert table.c.payment_info_id.primary_key is True
-    assert table.c.instructor_id.unique is True
-    assert table.c.instructor_id.nullable is False
-    assert table.c.version_num.nullable is False
-    for column_name in ("full_name", "account_number", "bank", "version_num"):
-        assert table.c[column_name].nullable is False
-
-    foreign_key = next(iter(table.c.instructor_id.foreign_keys))
-    assert foreign_key.target_fullname == "instructor.instructor_id"
+    assigned_to_fk = next(iter(table.c.assigned_to.foreign_keys))
+    assert assigned_to_fk.target_fullname == "admin.admin_id"

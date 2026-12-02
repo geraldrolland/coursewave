@@ -47,6 +47,7 @@ x-backend-environment: &backend-environment
   MINIO_COVER_BUCKET: "${MINIO_COVER_BUCKET:-coverimages}"
   MINIO_CERTIFICATE_BUCKET: "${MINIO_CERTIFICATE_BUCKET:-certificate}"
   MINIO_IDENTIFICATION_BUCKET: "${MINIO_IDENTIFICATION_BUCKET:-identification}"
+  MINIO_PROFESSIONAL_PHOTO_BUCKET: "${MINIO_PROFESSIONAL_PHOTO_BUCKET:-professional-photo}"
   MINIO_SECURE: "false"
 
   SENDGRID_API_KEY: "${SENDGRID_API_KEY:-SENDGRID_API_KEY_PLACEHOLDER}"
@@ -163,6 +164,8 @@ services:
         mc anonymous set download local/certificate
         mc mb --ignore-existing local/identification
         mc anonymous set download local/identification
+        mc mb --ignore-existing local/professional-photo
+        mc anonymous set download local/professional-photo
     networks:
       - coursewave
 

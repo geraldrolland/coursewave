@@ -2,9 +2,20 @@
 
 import logging
 from copy import deepcopy
-from uuid import UUID
+from typing import Annotated
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.concurrency import run_in_threadpool
+from minio import Minio
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -25,6 +36,11 @@ from app.services.instructor.schema import (
 from app.services.instructor.utils import (
     INSTRUCTOR_NOT_FOUND,
     _authenticated_instructor_id,
+    _delete_uploaded_picture,
+)
+from app.services.storage.minio import (
+    build_professional_photo_url,
+    upload_profile_picture,
 )
 
 router = APIRouter(prefix="/instructor/api/v1", tags=["instructors"])
@@ -37,6 +53,9 @@ PROFESSIONAL_INFO_UNDER_REVIEW = (
 )
 INSTRUCTOR_INFO_NOT_FOUND = "Instructor info not found"
 ONBOARD_NOT_FOUND = "Onboard record not found"
+PROFESSIONAL_PHOTO_UNAVAILABLE = (
+    "Professional photo service unavailable"
+)
 
 PROFESSIONAL_INFO_STATUS_PRIORITY = (
     InstructorVerificationStatus.UNDER_REVIEW,
@@ -179,6 +198,7 @@ def _apply_updates(
             mode="json",
             exclude_none=True,
             exclude_unset=True,
+            exclude={"professional_photo"},
         )
     )
     info.professional_info = professional_info
@@ -193,6 +213,7 @@ def _to_info_response(
         id=info.id,
         instructor_id=info.instructor_id,
         verification_status=info.verification_status,
+        rejection_reason=info.rejection_reason,
         version=info.version,
         professional_info=info.professional_info,
         education=info.education,
@@ -203,19 +224,53 @@ def _to_info_response(
     )
 
 
+async def _upload_professional_photo(
+    session: AsyncSession,
+    settings: Settings,
+    minio_client: Minio,
+    upload: UploadFile,
+    content_type: str,
+) -> tuple[str, str]:
+    """Upload a professional photo and return its key and URL."""
+
+    upload_data = await upload.read()
+    object_key = str(uuid4())
+    photo_url = build_professional_photo_url(settings, object_key)
+
+    try:
+        await run_in_threadpool(
+            upload_profile_picture,
+            minio_client,
+            settings.minio_professional_photo_bucket,
+            object_key,
+            upload_data,
+            content_type,
+        )
+    except Exception as exc:
+        await session.rollback()
+        logger.exception("Failed to upload a professional photo")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=PROFESSIONAL_PHOTO_UNAVAILABLE,
+        ) from exc
+
+    return object_key, photo_url
+
+
 @router.post(
     "/professional_info",
     response_model=InstructorInfoResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def create_professional_info(
-    payload: InstructorProfileCreateRequest,
+    payload: Annotated[InstructorProfileCreateRequest, Form()],
     request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> InstructorInfoResponse:
     """Store professional info on the instructor's latest info record."""
 
     settings: Settings = request.app.state.settings
+    minio_client: Minio = request.app.state.minio
 
     instructor = await _load_instructor(session, request)
     info = await _load_info(session, instructor)
@@ -226,6 +281,14 @@ async def create_professional_info(
             detail=PROFESSIONAL_INFO_ALREADY_EXISTS,
         )
 
+    object_key, photo_url = await _upload_professional_photo(
+        session,
+        settings,
+        minio_client,
+        payload.professional_photo,
+        payload.professional_photo_content_type,
+    )
+
     onboard_result = await session.exec(
         select(Onboard)
         .where(col(Onboard.instructor_id) == instructor.instructor_id)
@@ -233,15 +296,24 @@ async def create_professional_info(
     )
     onboard = onboard_result.first()
     if onboard is None:
+        await session.rollback()
+        await _delete_uploaded_picture(
+            minio_client,
+            settings.minio_professional_photo_bucket,
+            object_key,
+        )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ONBOARD_NOT_FOUND,
         )
 
-    info.professional_info = payload.model_dump(
+    professional_info = payload.model_dump(
         mode="json",
         exclude_none=True,
+        exclude={"professional_photo"},
     )
+    professional_info["professional_photo_url"] = photo_url
+    info.professional_info = professional_info
 
     onboard.onboarding_step += 1
     if onboard.onboarding_step >= settings.onboarding_max_steps:
@@ -254,6 +326,11 @@ async def create_professional_info(
         await session.commit()
     except Exception:
         await session.rollback()
+        await _delete_uploaded_picture(
+            minio_client,
+            settings.minio_professional_photo_bucket,
+            object_key,
+        )
         raise
 
     return _to_info_response(info)
@@ -290,11 +367,14 @@ async def get_professional_info(
     status_code=status.HTTP_200_OK,
 )
 async def update_professional_info(
-    payload: InstructorProfileUpdateRequest,
+    payload: Annotated[InstructorProfileUpdateRequest, Form()],
     request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> InstructorInfoResponse:
     """Update professional info or create a new info version."""
+
+    settings: Settings = request.app.state.settings
+    minio_client: Minio = request.app.state.minio
 
     instructor = await _load_instructor(session, request)
     latest = await _get_latest_instructor_info(
@@ -349,10 +429,29 @@ async def update_professional_info(
 
     _apply_updates(info, payload)
 
+    uploaded_object_key: str | None = None
+    if payload.professional_photo is not None:
+        uploaded_object_key, photo_url = await _upload_professional_photo(
+            session,
+            settings,
+            minio_client,
+            payload.professional_photo,
+            payload.professional_photo_content_type or "image/jpeg",
+        )
+        professional_info = dict(info.professional_info or {})
+        professional_info["professional_photo_url"] = photo_url
+        info.professional_info = professional_info
+
     try:
         await session.commit()
     except Exception:
         await session.rollback()
+        if uploaded_object_key is not None:
+            await _delete_uploaded_picture(
+                minio_client,
+                settings.minio_professional_photo_bucket,
+                uploaded_object_key,
+            )
         raise
 
     return _to_info_response(info)
@@ -364,5 +463,6 @@ __all__ = [
     "PROFESSIONAL_INFO_ALREADY_EXISTS",
     "PROFESSIONAL_INFO_NOT_FOUND",
     "PROFESSIONAL_INFO_UNDER_REVIEW",
+    "PROFESSIONAL_PHOTO_UNAVAILABLE",
     "router",
 ]

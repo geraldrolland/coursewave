@@ -16,6 +16,12 @@ class TemplateType(str, Enum):
     OTP = "otp"
     EMAIL_VERIFICATION = "email_verification"
     FORGOT_PASSWORD = "forgot_password"
+    INSTRUCTOR_PROFILE_VERIFICATION_REQUEST = (
+        "instructor profile verification request"
+    )
+    PROFILE_REVIEW_SUBMITTED = "profile_review_submitted"
+    INSTRUCTOR_PROFILE_VERIFIED = "instructor_profile_verified"
+    INSTRUCTOR_PROFILE_REJECTED = "instructor_profile_rejected"
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,24 @@ template_registery: dict[TemplateType, dict[str, str]] = {
     },
     TemplateType.FORGOT_PASSWORD: {
         "template_dir": "templates/email/forgot_password",
+        "template": "v1.html",
+    },
+    TemplateType.INSTRUCTOR_PROFILE_VERIFICATION_REQUEST: {
+        "template_dir": (
+            "templates/email/instructor_profile_verification_request"
+        ),
+        "template": "v1.html",
+    },
+    TemplateType.PROFILE_REVIEW_SUBMITTED: {
+        "template_dir": "templates/email/profile_review_submitted",
+        "template": "v1.html",
+    },
+    TemplateType.INSTRUCTOR_PROFILE_VERIFIED: {
+        "template_dir": "templates/email/instructor_profile_verified",
+        "template": "v1.html",
+    },
+    TemplateType.INSTRUCTOR_PROFILE_REJECTED: {
+        "template_dir": "templates/email/instructor_profile_rejected",
         "template": "v1.html",
     },
 }

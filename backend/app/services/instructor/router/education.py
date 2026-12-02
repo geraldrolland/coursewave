@@ -212,6 +212,7 @@ def _to_info_response(
         id=info.id,
         instructor_id=info.instructor_id,
         verification_status=info.verification_status,
+        rejection_reason=info.rejection_reason,
         version=info.version,
         professional_info=info.professional_info,
         education=info.education,
@@ -318,7 +319,6 @@ async def create_education(
         onboard.is_onboarded = True
     elif onboard.onboarding_status is OnboardingStatus.NOT_STARTED:
         onboard.onboarding_status = OnboardingStatus.IN_PROGRESS
-
     try:
         await session.commit()
     except Exception:

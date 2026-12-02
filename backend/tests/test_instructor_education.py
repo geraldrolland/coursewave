@@ -151,6 +151,7 @@ def test_create_education_stores_json_and_returns_instructor_info() -> None:
         "id",
         "instructor_id",
         "verification_status",
+        "rejection_reason",
         "version",
         "professional_info",
         "education",

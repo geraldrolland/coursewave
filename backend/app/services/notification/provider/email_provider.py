@@ -26,6 +26,16 @@ EMAIL_SUBJECT_REGISTRY = {
     "email_verification": "verify your email",
     "otp": "your verification code",
     "forgot_password": "reset your password",
+    "instructor profile verification request": (
+        "instructor profile verification request"
+    ),
+    "profile_review_submitted": "profile review submitted",
+    "instructor_profile_verified": (
+        "Your instructor profile is verified and published"
+    ),
+    "instructor_profile_rejected": (
+        "Your instructor profile was not approved"
+    ),
 }
 
 

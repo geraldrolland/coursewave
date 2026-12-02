@@ -86,6 +86,7 @@ celery_app = Celery(
     imports=(
         "app.services.notification.task.process_notification",
         "app.services.outbox.task.process_outbox",
+        "app.services.verification.task.verification_distributor",
     ),
 )
 
@@ -114,6 +115,10 @@ celery_app.conf.update(
             "routing_key": TASK_QUEUE,
         },
         TASK_OUTBOX: {
+            "queue": TASK_QUEUE,
+            "routing_key": TASK_QUEUE,
+        },
+        "verification.verification_distributor": {
             "queue": TASK_QUEUE,
             "routing_key": TASK_QUEUE,
         },

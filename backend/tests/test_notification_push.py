@@ -78,8 +78,11 @@ def test_push_notification_streams_only_authenticated_user_messages() -> None:
                 "type": "message",
                 "data": json.dumps(
                     {
-                        "recipient_id": "another-user",
-                        "message": {"title": "Not for Ada"},
+                        "channel": settings.notification_topic,
+                        "message": {
+                            "recipient_id": "another-user",
+                            "title": "Not for Ada",
+                        },
                     }
                 ),
             },
@@ -87,8 +90,11 @@ def test_push_notification_streams_only_authenticated_user_messages() -> None:
                 "type": "message",
                 "data": json.dumps(
                     {
-                        "recipient_id": USER["id"],
-                        "message": {"title": "For Ada"},
+                        "channel": settings.notification_topic,
+                        "message": {
+                            "recipient_id": USER["id"],
+                            "title": "For Ada",
+                        },
                     }
                 ),
             },
@@ -110,8 +116,7 @@ def test_push_notification_streams_only_authenticated_user_messages() -> None:
             event = read_first_data_event(response)
 
     payload = json.loads(event[len("data: "):])
-    assert payload["recipient_id"] == USER["id"]
-    assert payload["message"] == {"title": "For Ada"}
+    assert payload == {"recipient_id": USER["id"], "title": "For Ada"}
     assert redis.pubsub_instance.subscribed == settings.notification_topic
     assert redis.pubsub_instance.unsubscribed == settings.notification_topic
     assert redis.pubsub_instance.closed is True
@@ -128,14 +133,22 @@ def test_push_notification_skips_malformed_and_unidentified_messages() -> None:
             {"type": "message", "data": "not-json"},
             {
                 "type": "message",
-                "data": json.dumps({"message": {"title": "No recipient"}}),
+                "data": json.dumps(
+                    {
+                        "channel": settings.notification_topic,
+                        "message": {"title": "No recipient"},
+                    }
+                ),
             },
             {
                 "type": "message",
                 "data": json.dumps(
                     {
-                        "user_id": USER["id"],
-                        "message": {"title": "For Ada"},
+                        "channel": settings.notification_topic,
+                        "message": {
+                            "user_id": USER["id"],
+                            "title": "For Ada",
+                        },
                     }
                 ),
             },
@@ -153,8 +166,7 @@ def test_push_notification_skips_malformed_and_unidentified_messages() -> None:
             event = read_first_data_event(response)
 
     payload = json.loads(event[len("data: "):])
-    assert payload["user_id"] == USER["id"]
-    assert payload["message"] == {"title": "For Ada"}
+    assert payload == {"user_id": USER["id"], "title": "For Ada"}
 
 
 def test_push_notification_requires_authentication() -> None:

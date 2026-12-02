@@ -5,7 +5,14 @@ from enum import Enum
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import Column, DateTime, JSON, Enum as SAEnum, func
+from sqlalchemy import (
+    Column,
+    DateTime,
+    JSON,
+    Enum as SAEnum,
+    Text,
+    func,
+)
 from sqlmodel import Field, SQLModel
 
 from app.base_utils import utc_now
@@ -50,6 +57,19 @@ class InstructorInfo(SQLModel, table=True):
         foreign_key="instructor.instructor_id",
         index=True,
     )
+    assigned_to: UUID | None = Field(
+        default=None,
+        foreign_key="admin.admin_id",
+        index=True,
+    )
+    assign_date: datetime | None = Field(
+        default=None,
+        sa_column=Column(
+            DateTime(timezone=True),
+            nullable=True,
+            index=True,
+        ),
+    )
     verification_status: InstructorVerificationStatus = Field(
         default=InstructorVerificationStatus.PENDING_REVIEW,
         sa_column=Column(
@@ -61,6 +81,10 @@ class InstructorInfo(SQLModel, table=True):
             nullable=False,
             default=InstructorVerificationStatus.PENDING_REVIEW,
         ),
+    )
+    rejection_reason: str | None = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
     )
     version: int = Field(default=1)
     professional_info: dict[str, Any] | None = Field(

@@ -1,0 +1,9 @@
+"""Verification service."""
+
+VERIFICATION_NOTIFICATION_CHANNEL = "notification:verify-instructor"
+VERIFICATION_LIST_PAGE_SIZE = 25
+
+__all__ = [
+    "VERIFICATION_LIST_PAGE_SIZE",
+    "VERIFICATION_NOTIFICATION_CHANNEL",
+]

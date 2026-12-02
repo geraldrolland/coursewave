@@ -438,3 +438,29 @@ def test_email_provider_requires_a_recipient() -> None:
 
 def test_forgot_password_email_subject_is_registered() -> None:
     assert EMAIL_SUBJECT_REGISTRY["forgot_password"] == "reset your password"
+
+
+def test_instructor_profile_verification_subject_is_registered() -> None:
+    assert (
+        EMAIL_SUBJECT_REGISTRY["instructor profile verification request"]
+        == "instructor profile verification request"
+    )
+
+
+def test_profile_review_submitted_subject_is_registered() -> None:
+    assert (
+        EMAIL_SUBJECT_REGISTRY["profile_review_submitted"]
+        == "profile review submitted"
+    )
+
+
+def test_instructor_profile_verified_subject_is_registered() -> None:
+    assert EMAIL_SUBJECT_REGISTRY["instructor_profile_verified"] == (
+        "Your instructor profile is verified and published"
+    )
+
+
+def test_instructor_profile_rejected_subject_is_registered() -> None:
+    assert EMAIL_SUBJECT_REGISTRY["instructor_profile_rejected"] == (
+        "Your instructor profile was not approved"
+    )

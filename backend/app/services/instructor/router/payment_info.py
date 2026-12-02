@@ -193,6 +193,7 @@ def _to_info_response(
         id=info.id,
         instructor_id=info.instructor_id,
         verification_status=info.verification_status,
+        rejection_reason=info.rejection_reason,
         version=info.version,
         professional_info=info.professional_info,
         education=info.education,
